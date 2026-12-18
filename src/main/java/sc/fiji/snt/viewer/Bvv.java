@@ -733,7 +733,7 @@ public class Bvv extends AbstractBigViewer {
         for (final Object item : imgs) {
             switch (item) {
                 case ImagePlus imp -> bvv.showImagePlus(imp); // manages multiSources internally
-                case ImgPlus<?> img -> bvv.showImgPlus(Collections.singletonList((ImgPlus) img)); // manages multiSources internally
+                case ImgPlus<?> img -> bvv.showImgPlus((List) Collections.singletonList(img)); // manages multiSources internally
                 case RandomAccessibleInterval<?> rai -> {
                     // show(RAI, cal) doesn't manage multiSources or groups; handle both here
                     final BvvStackSource<?> src = (BvvStackSource<?>) bvv.show((RandomAccessibleInterval) rai, (double[]) null);

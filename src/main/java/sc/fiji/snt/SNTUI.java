@@ -6696,7 +6696,7 @@ public class SNTUI extends JDialog {
             }
             case (CACHING_DATA) -> updateStatusText("Unloading cached data", true);
             case (RUNNING_CMD) -> updateStatusText("Requesting command cancellation", true);
-            case (CALCULATING_HESSIAN_I), (CALCULATING_HESSIAN_II) ->
+            case CALCULATING_HESSIAN_I, CALCULATING_HESSIAN_II ->
                     updateStatusText("Cancelling Hessian generation...", true);
             case (WAITING_FOR_SIGMA_POINT_I) -> {
                 if (sigmaPalette != null) sigmaPalette.dismiss();
