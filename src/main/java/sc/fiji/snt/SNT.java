@@ -5774,6 +5774,10 @@ public class SNT extends MultiDThreePanes implements
 		if (getUI().sciViewSNT != null) {
 			new Thread(() -> getUI().sciViewSNT.syncPathManagerList()).start();
 		}
+		if (getUI().bvbSNT != null && getUI().bvbSNT.isOpen()) {
+			final sc.fiji.snt.viewer.Bvb bvb = getUI().bvbSNT;
+			new Thread(bvb::syncPathManagerList, "SNT BVB sync").start();
+		}
 	}
 
 	public void updateAllViewers() {

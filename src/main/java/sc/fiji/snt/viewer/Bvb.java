@@ -1,0 +1,458 @@
+/*-
+ * #%L
+ * Fiji distribution of ImageJ for the life sciences.
+ * %%
+ * Copyright (C) 2010 - 2026 Fiji developers.
+ * %%
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ * 
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ * 
+ * You should have received a copy of the GNU General Public
+ * License along with this program.  If not, see
+ * <http://www.gnu.org/licenses/gpl-3.0.html>.
+ * #L%
+ */
+
+package sc.fiji.snt.viewer;
+
+import java.awt.Color;
+import java.awt.FlowLayout;
+import java.lang.reflect.InvocationTargetException;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.Supplier;
+
+import javax.swing.JButton;
+import javax.swing.JPanel;
+import javax.swing.SwingUtilities;
+
+import bvb.core.BVBHost;
+import bvb.core.BigVolumeBrowser;
+import bvb.shapes.SkeletonData;
+import bvb.shapes.SkeletonShape;
+import bvvpg.vistools.BvvStackSource;
+import mpicbg.spim.data.generic.AbstractSpimData;
+import net.imglib2.util.ValuePair;
+import ij.ImagePlus;
+import sc.fiji.snt.Path;
+import sc.fiji.snt.SNT;
+import sc.fiji.snt.SNTPrefs;
+import sc.fiji.snt.SNTUtils;
+import sc.fiji.snt.Tree;
+
+/**
+ * Shows SNT's image and reconstructions in BigVolumeBrowser (BVB) and keeps them up to date with the Path Manager
+ * (display and sync only: tracing still happens in SNT's other viewers). Each {@link Tree} becomes one BVB skeleton
+ * (one per frame for time-lapse data), drawn as tubes or centre lines with BVB's own render settings.
+ * <p>
+ * BVB is an optional dependency: check {@link sc.fiji.snt.util.Integration#BVB} before using this class.
+ * </p>
+ */
+public class Bvb {
+
+	static { net.imagej.patcher.LegacyInjector.preinit(); } // required for _every_ class that imports ij. classes
+
+	/** Title of the BVB window. */
+	public static final String TITLE = "SNT BigVolumeBrowser";
+
+	private final SNT snt;
+	private volatile BigVolumeBrowser bvb;
+	private final Host host = new Host();
+
+	/** Skeletons shown, by key (tree label, plus frame for time-lapse data). */
+	private final Map<String, Rendered> rendered = new LinkedHashMap<>();
+	/** BVB sources of the images shown (one per channel). */
+	private final List<BvvStackSource<?>> imageSources = new java.util.concurrent.CopyOnWriteArrayList<>();
+	/** Trees added with {@link #addTree(Tree)} (not from the Path Manager), by label. */
+	private final Map<String, Tree> standaloneTrees = new LinkedHashMap<>();
+
+	/** A shown skeleton and what it was built from, to tell geometry changes from colour-only ones. */
+	private static class Rendered {
+		final SkeletonShape shape;
+		long geometryHash;
+		long colorHash;
+
+		Rendered(final SkeletonShape shape, final long geometryHash, final long colorHash) {
+			this.shape = shape;
+			this.geometryHash = geometryHash;
+			this.colorHash = colorHash;
+		}
+	}
+
+	/**
+	 * Creates a viewer tethered to SNT: {@link #syncPathManagerList()} shows SNT's paths.
+	 *
+	 * @param snt the SNT instance
+	 */
+	public Bvb(final SNT snt) {
+		this.snt = snt;
+	}
+
+	/** Creates a standalone viewer (e.g., for scripts): add trees with {@link #addTree(Tree)}. */
+	public Bvb() {
+		this(null);
+	}
+
+	/**
+	 * Opens the BVB window, if not open yet. Call it from a background thread.
+	 *
+	 * @return the BVB instance
+	 */
+	public synchronized BigVolumeBrowser show() {
+		if (bvb == null || bvb.isClosed()) {
+			rendered.clear();
+			imageSources.clear();
+			final BigVolumeBrowser newBvb = new BigVolumeBrowser();
+			newBvb.startBVB(TITLE, host);
+			bvb = newBvb;
+		}
+		return bvb;
+	}
+
+	/** @return the BVB instance, or null if the window was never opened or was closed */
+	public BigVolumeBrowser getBVB() {
+		final BigVolumeBrowser b = bvb;
+		return (b == null || b.isClosed()) ? null : b;
+	}
+
+	/** @return whether the BVB window is open */
+	public boolean isOpen() {
+		return getBVB() != null;
+	}
+
+	/** Brings the BVB window to the front, if open. */
+	public void toFront() {
+		final BigVolumeBrowser b = getBVB();
+		if (b != null) SwingUtilities.invokeLater(() -> b.bvvFrame.toFront());
+	}
+
+	/** @return the SNT instance this viewer is tethered to, or null */
+	public SNT getSNT() {
+		return snt;
+	}
+
+	/**
+	 * Shows SNT's image in BVB (all channels and frames of the image being traced). Nothing happens in Stream mode
+	 * or if SNT has no image.
+	 *
+	 * @return true if an image was added
+	 */
+	public boolean showSNTImage() {
+		if (snt == null) return false;
+		final ImagePlus imp = snt.getImagePlus();
+		if (imp == null) {
+			SNTUtils.log("BVB: no image to show (Stream mode or no image loaded)");
+			return false;
+		}
+		return showImage(imp);
+	}
+
+	/**
+	 * Adds an image to BVB. Coordinates follow its calibration, as SNT's paths do.
+	 *
+	 * @param imp the image
+	 * @return true if it was added (BVB logs why it was not)
+	 */
+	public boolean showImage(final ImagePlus imp) {
+		final BigVolumeBrowser b = show();
+		final ValuePair<AbstractSpimData<?>, List<BvvStackSource<?>>> added = onEDT(() -> b.addImagePlus(imp));
+		if (added != null) imageSources.addAll(added.getB());
+		if (added != null && snt != null && imp.getNFrames() > 1) {
+			final int t = snt.getFrame() - 1;
+			SwingUtilities.invokeLater(() -> {
+				if (b.bvvViewer != null) b.bvvViewer.setTimepoint(t);
+			});
+		}
+		return added != null;
+	}
+
+	/**
+	 * Opens an image from a path or URI (BDV XML/HDF5, OME-Zarr, N5, or anything Bio-Formats reads) in BVB.
+	 *
+	 * @param location the file path or URI
+	 * @throws java.io.IOException if it cannot be read
+	 */
+	public void showImage(final String location) throws java.io.IOException {
+		imageSources.addAll(show().openData(location).getB());
+	}
+
+	/**
+	 * @return the BVB sources of the images shown (one per channel), e.g. to read their pixels with
+	 *         {@link BigVolumeBrowser#getSourceRAI(BvvStackSource, int, int)}
+	 */
+	public List<BvvStackSource<?>> getImageSources() {
+		return new ArrayList<>(imageSources);
+	}
+
+	/**
+	 * (Re)loads the paths of the Path Manager: new trees are added, changed ones rebuilt (or only recoloured if their
+	 * geometry did not change), and deleted ones removed. Any thread.
+	 *
+	 * @return true if the Path Manager has paths
+	 * @throws IllegalArgumentException if this viewer is not tethered to SNT
+	 */
+	public boolean syncPathManagerList() {
+		if (snt == null)
+			throw new IllegalArgumentException("Only available in SNT-tethered instances");
+		final Collection<Tree> trees = snt.getPathAndFillManager().getTrees();
+		final Map<String, Tree> byLabel = new LinkedHashMap<>(standaloneTrees);
+		for (final Tree tree : trees) byLabel.put(label(tree), tree);
+		sync(byLabel);
+		return !trees.isEmpty();
+	}
+
+	/**
+	 * Adds a tree (or replaces the one with the same label). Any thread.
+	 *
+	 * @param tree the tree; its label identifies it
+	 */
+	public void addTree(final Tree tree) {
+		standaloneTrees.put(label(tree), tree);
+		if (snt != null) syncPathManagerList();
+		else sync(new LinkedHashMap<>(standaloneTrees));
+	}
+
+	/**
+	 * Removes a tree added with {@link #addTree(Tree)}.
+	 *
+	 * @param tree the tree
+	 * @return true if it was shown
+	 */
+	public boolean removeTree(final Tree tree) {
+		final boolean removed = standaloneTrees.remove(label(tree)) != null;
+		if (removed) {
+			if (snt != null) syncPathManagerList();
+			else sync(new LinkedHashMap<>(standaloneTrees));
+		}
+		return removed;
+	}
+
+	/** @return the BVB skeletons currently shown, by key (tree label, with the frame for time-lapse data) */
+	public Map<String, SkeletonShape> getSkeletons() {
+		synchronized (rendered) {
+			final Map<String, SkeletonShape> out = new LinkedHashMap<>();
+			rendered.forEach((k, v) -> out.put(k, v.shape));
+			return out;
+		}
+	}
+
+	/** Closes the BVB window. */
+	public void dispose() {
+		final BigVolumeBrowser b = bvb;
+		if (b != null && !b.isClosed()) SwingUtilities.invokeLater(b::shutDownAll);
+	}
+
+	private synchronized void sync(final Map<String, Tree> trees) {
+		final BigVolumeBrowser b = show();
+		// one skeleton per tree, or per tree and frame for time-lapse data
+		final Map<String, Part> parts = new LinkedHashMap<>();
+		final boolean timeLapse = isTimeLapse();
+		for (final Map.Entry<String, Tree> e : trees.entrySet()) {
+			if (!timeLapse) {
+				parts.put(e.getKey(), new Part(e.getValue().list(), -1));
+				continue;
+			}
+			final Map<Integer, List<Path>> byFrame = new TreeMap<>();
+			for (final Path p : e.getValue().list())
+				byFrame.computeIfAbsent(p.getFrame(), k -> new ArrayList<>()).add(p);
+			byFrame.forEach((frame, paths) -> parts.put(e.getKey() + " [t" + frame + "]", new Part(paths, frame - 1)));
+		}
+		synchronized (rendered) {
+			// removed trees
+			final List<String> gone = new ArrayList<>();
+			for (final String key : rendered.keySet())
+				if (!parts.containsKey(key)) gone.add(key);
+			for (final String key : gone) b.removeSkeleton(rendered.remove(key).shape);
+			// new and changed trees
+			for (final Map.Entry<String, Part> e : parts.entrySet()) {
+				final Part part = e.getValue();
+				final SkeletonData data = toSkeletonData(part.paths);
+				if (data.isEmpty()) {
+					final Rendered old = rendered.remove(e.getKey());
+					if (old != null) b.removeSkeleton(old.shape);
+					continue;
+				}
+				final long geometryHash = geometryHash(part.paths);
+				final long colorHash = colorHash(data);
+				final Rendered old = rendered.get(e.getKey());
+				if (old == null) {
+					final SkeletonShape shape = b.addSkeleton(e.getKey(), data, rendered.isEmpty());
+					if (part.timePoint >= 0) shape.setTimePoint(part.timePoint);
+					rendered.put(e.getKey(), new Rendered(shape, geometryHash, colorHash));
+				} else if (old.geometryHash != geometryHash) {
+					b.replaceSkeleton(old.shape, data);
+					old.geometryHash = geometryHash;
+					old.colorHash = colorHash;
+				} else if (old.colorHash != colorHash) {
+					b.recolorSkeleton(old.shape, colorsOf(data));
+					old.colorHash = colorHash;
+				}
+			}
+		}
+		b.repaintBVV();
+	}
+
+	private boolean isTimeLapse() {
+		if (snt == null) return false;
+		final ImagePlus imp = snt.getImagePlus();
+		return imp != null && imp.getNFrames() > 1;
+	}
+
+	private record Part(List<Path> paths, int timePoint) {}
+
+	private static String label(final Tree tree) {
+		final String label = tree.getLabel();
+		return (label == null || label.isBlank()) ? "Tree " + System.identityHashCode(tree) : label;
+	}
+
+	/**
+	 * Converts paths to BVB's skeleton data: world coordinates as they are, one branch per path (id =
+	 * {@link Path#getID()}), joined to its parent at the branch point, with node radii (0 = BVB's automatic radius),
+	 * SWC type and the colours SNT shows: custom path colour, otherwise the (de)selected path colour, with node
+	 * colours taking precedence.
+	 *
+	 * @param paths the paths of one tree (the versions in use, fitted or not)
+	 * @return the skeleton data
+	 */
+	public static SkeletonData toSkeletonData(final Collection<Path> paths) {
+		final Map<Path, Integer> ids = new IdentityHashMap<>();
+		for (final Path p : paths) ids.put(p, p.getID());
+		final SkeletonData data = new SkeletonData();
+		for (final Path p : paths) {
+			final int n = p.size();
+			if (n == 0) continue;
+			final double[] xyz = new double[n * 3];
+			for (int i = 0; i < n; i++) {
+				final Path.PathNode node = p.getNode(i);
+				xyz[i * 3] = node.x;
+				xyz[i * 3 + 1] = node.y;
+				xyz[i * 3 + 2] = node.z;
+			}
+			double[] radii = null;
+			if (p.hasRadii()) {
+				radii = new double[n];
+				for (int i = 0; i < n; i++) radii[i] = Math.max(0, p.getNodeRadius(i));
+			}
+			// parent: the path's parent, or the version of it in use (fitted or not)
+			int parentId = SkeletonData.NO_PARENT;
+			int parentNode = 0;
+			Path parent = p.getParentPath();
+			if (parent != null && !ids.containsKey(parent) && parent.getFitted() != null && ids.containsKey(parent.getFitted()))
+				parent = parent.getFitted();
+			if (parent != null && ids.containsKey(parent) && parent.size() > 0 && p.getBranchPointIndex() >= 0) {
+				parentId = ids.get(parent);
+				parentNode = Math.min(p.getBranchPointIndex(), parent.size() - 1);
+			}
+			data.addBranch(p.getID(), xyz, radii, colors(p), parentId, parentNode, Math.max(0, p.getSWCType()));
+		}
+		return data;
+	}
+
+	/** ARGB of a path as SNT shows it: one value, or one per node if the path has node colours */
+	private static int[] colors(final Path p) {
+		final Color pathColor;
+		if (p.hasCustomColor()) pathColor = p.getColor();
+		else pathColor = p.isSelected() ? SNTPrefs.selectedPathColor() : SNTPrefs.deselectedPathColor();
+		final int pathARGB = (pathColor == null) ? 0xFFFFFFFF : pathColor.getRGB();
+		if (!p.hasNodeColors()) return new int[] { pathARGB };
+		final Color[] nodeColors = p.getNodeColors();
+		final int[] argb = new int[nodeColors.length];
+		for (int i = 0; i < argb.length; i++)
+			argb[i] = (nodeColors[i] == null) ? pathARGB : nodeColors[i].getRGB();
+		return argb;
+	}
+
+	private static Map<Integer, int[]> colorsOf(final SkeletonData data) {
+		final Map<Integer, int[]> out = new HashMap<>();
+		for (final SkeletonData.Branch br : data.branches()) {
+			final int[] argb = new int[br.size()];
+			for (int i = 0; i < argb.length; i++) argb[i] = br.argb(i, 0xFFFFFFFF);
+			out.put(br.getId(), argb);
+		}
+		return out;
+	}
+
+	/** Changes when nodes, radii, branches or the joins between them change (not colours). */
+	private static long geometryHash(final Collection<Path> paths) {
+		long h = 1125899906842597L;
+		for (final Path p : paths) {
+			h = h * 31 + p.getID();
+			h = h * 31 + p.size();
+			h = h * 31 + p.getSWCType();
+			h = h * 31 + p.getBranchPointIndex();
+			final Path parent = p.getParentPath();
+			h = h * 31 + (parent == null ? -1 : parent.getID());
+			for (int i = 0; i < p.size(); i++) {
+				final Path.PathNode node = p.getNode(i);
+				h = h * 31 + Double.hashCode(node.x);
+				h = h * 31 + Double.hashCode(node.y);
+				h = h * 31 + Double.hashCode(node.z);
+				h = h * 31 + Double.hashCode(node.getRadius());
+			}
+		}
+		return h;
+	}
+
+	private static long colorHash(final SkeletonData data) {
+		long h = 17;
+		for (final SkeletonData.Branch br : data.branches()) {
+			h = h * 31 + br.getId();
+			for (int i = 0; i < br.size(); i++) h = h * 31 + br.argb(i, 0);
+		}
+		return h;
+	}
+
+	private static <T> T onEDT(final Supplier<T> job) {
+		if (SwingUtilities.isEventDispatchThread()) return job.get();
+		final List<T> out = new ArrayList<>(1);
+		try {
+			SwingUtilities.invokeAndWait(() -> out.add(job.get()));
+		} catch (final InterruptedException e) {
+			Thread.currentThread().interrupt();
+			return null;
+		} catch (final InvocationTargetException e) {
+			throw new RuntimeException(e.getCause());
+		}
+		return out.getFirst();
+	}
+
+	/** SNT's part of the BVB window: a card with a sync button, re-added after BVB restarts. */
+	private class Host implements BVBHost {
+
+		@Override
+		public void install(final BigVolumeBrowser b) {
+			if (snt == null) return;
+			final JPanel panel = new JPanel(new FlowLayout(FlowLayout.LEFT));
+			final JButton sync = new JButton("Sync with SNT");
+			sync.setToolTipText("Reload the paths of SNT's Path Manager");
+			sync.addActionListener(e -> new Thread(Bvb.this::syncPathManagerList, "SNT BVB sync").start());
+			panel.add(sync);
+			b.addCard("SNT", panel, true);
+		}
+
+		@Override
+		public void bvbRestarted() {
+			// skeletons are kept by BVB across restarts, nothing to do
+		}
+
+		@Override
+		public void bvbClosed() {
+			synchronized (rendered) {
+				rendered.clear();
+			}
+		}
+	}
+}

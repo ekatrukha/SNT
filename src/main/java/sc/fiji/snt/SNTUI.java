@@ -60,6 +60,7 @@ import sc.fiji.snt.util.*;
 import sc.fiji.snt.viewer.AbstractBigViewer;
 import sc.fiji.snt.viewer.RegionSelector;
 import sc.fiji.snt.viewer.Bdv;
+import sc.fiji.snt.viewer.Bvb;
 import sc.fiji.snt.viewer.Bvv;
 import sc.fiji.snt.viewer.Viewer3D;
 
@@ -178,6 +179,9 @@ public class SNTUI extends JDialog {
     protected SciViewSNT sciViewSNT;
     private JButton openSciView;
     private JButton svSyncPathManager;
+
+    /* BigVolumeBrowser (optional): display and sync of reconstructions, see Bvb */
+    protected Bvb bvbSNT;
 
     /* AbstractBigViewers */
     protected Bvv bvvSNT;
@@ -539,6 +543,15 @@ public class SNTUI extends JDialog {
         tab3.add(GuiUtils.longSmallMsg(msg4, "bdv-logo-light.svg", !plugin.isStreamMode(), tab3), c3);
         c3.gridy++;
         tab3.add(bvvPanel(viewerPanelBuilder), c3);
+
+        c3.gridy++;
+        InternalUtils.addSeparatorWithURL(tab3, "BigVolumeBrowser:", false, false, c3);
+        ++c3.gridy;
+        final String msgBvb = "BigVolumeBrowser (BVB) shows images, meshes and reconstructions (as tubes or " +
+                "centre lines) with GPU volume rendering, and follows Path Manager changes. Discrete graphics card recommended.";
+        tab3.add(GuiUtils.longSmallMsg(msgBvb, "bvb-logo.svg", true, tab3), c3);
+        c3.gridy++;
+        tab3.add(bvbPanel(viewerPanelBuilder), c3);
 
         c3.gridy++;
         InternalUtils.addSeparatorWithURL(tab3, "sciview:", false, false, c3);
@@ -1245,6 +1258,8 @@ public class SNTUI extends JDialog {
         recViewerFrame = null;
         if (bvvSNT != null) bvvSNT.dispose();
         if (bdvSNT != null) bdvSNT.dispose();
+        if (bvbSNT != null) bvbSNT.dispose();
+        bvbSNT = null;
         if (sciViewSNT != null && sciViewSNT.getSciView() != null && sciViewSNT.getSciView().mainWindow != null)
             sciViewSNT.getSciView().mainWindow.close();
         if (bvvSeedHandler != null) { bvvSeedHandler.dispose(); bvvSeedHandler = null; }
@@ -3449,6 +3464,61 @@ public class SNTUI extends JDialog {
         });
 
         return viewerPanelBuilder.createViewerPanel(openSciView, svSyncPathManager);
+    }
+
+    private JPanel bvbPanel(final ViewerPanelBuilder viewerPanelBuilder) {
+        final JButton openBVB = new JButton("Open BVB");
+        openBVB.putClientProperty("cmdFinder-keywords", "BigVolumeBrowser,BVB,big data,render,GPU,Zarr,tubes,meshes");
+        openBVB.putClientProperty("cmdFinder-icon",
+                new FlatSVGIcon("gui/bvb-logo.svg", IconFactory.defaultSize(), IconFactory.defaultSize()));
+        openBVB.addActionListener(e -> {
+            if (!EnableIntegrationCmd.requireOrPrompt(Integration.BVB,
+                    plugin.getContext().getService(CommandService.class))) return;
+            if (bvbSNT != null && bvbSNT.isOpen()) {
+                bvbSNT.toFront();
+                return;
+            }
+            openBVB.setEnabled(false);
+            showStatus("Opening BigVolumeBrowser. Please wait...", true);
+            new SwingWorker<Bvb, Object>() {
+                @Override
+                protected Bvb doInBackground() {
+                    // Exceptions propagate to done() via get(), so they are reported once, on the EDT
+                    final Bvb viewer = (bvbSNT != null) ? bvbSNT : new Bvb(plugin);
+                    viewer.show();
+                    viewer.showSNTImage();
+                    if (pathAndFillManager.size() > 0) viewer.syncPathManagerList();
+                    return viewer;
+                }
+
+                @Override
+                protected void done() {
+                    try {
+                        bvbSNT = get();
+                        showStatus("BigVolumeBrowser opened", true);
+                    } catch (final ExecutionException ex) {
+                        guiUtils.error(ex.getCause() == null ? ex : ex.getCause());
+                        no3DCapabilitiesError("BigVolumeBrowser");
+                    } catch (final InterruptedException | CancellationException ignored) {
+                        // User canceled or thread interrupted, do nothing
+                    } finally {
+                        openBVB.setEnabled(true);
+                    }
+                }
+            }.execute();
+        });
+        final JButton syncBVB = viewerPanelBuilder.createSyncButton("Sync BigVolumeBrowser");
+        syncBVB.addActionListener(e -> {
+            if (bvbSNT == null || !bvbSNT.isOpen()) {
+                guiError("BigVolumeBrowser is not open.");
+                return;
+            }
+            final Bvb viewer = bvbSNT;
+            new Thread(viewer::syncPathManagerList, "SNT BVB sync").start();
+            final String msg = (pathAndFillManager.size() == 0) ? "There are no traced paths" : "BigVolumeBrowser synchronized";
+            showStatus(msg, true);
+        });
+        return viewerPanelBuilder.createViewerPanel(openBVB, syncBVB);
     }
 
     private JPanel bvvPanel(final ViewerPanelBuilder viewerPanelBuilder) {
