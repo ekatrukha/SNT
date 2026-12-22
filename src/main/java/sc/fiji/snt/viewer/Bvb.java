@@ -47,6 +47,7 @@ import bvb.shapes.SkeletonData;
 import bvb.shapes.SkeletonShape;
 import bvb.shapes.Spots;
 import net.imglib2.RealPoint;
+import bdv.viewer.SourceAndConverter;
 import bvvpg.vistools.BvvStackSource;
 import mpicbg.spim.data.generic.AbstractSpimData;
 import net.imglib2.util.ValuePair;
@@ -181,12 +182,66 @@ public class Bvb {
 	 */
 	public boolean showSNTImage() {
 		if (snt == null) return false;
+		if (snt.isStreamMode()) return showStreamedData();
 		final ImagePlus imp = snt.getImagePlus();
 		if (imp == null) {
-			SNTUtils.log("BVB: no image to show (Stream mode or no image loaded)");
+			SNTUtils.log("BVB: no image to show (no image loaded)");
 			return false;
 		}
 		return showImage(imp);
+	}
+
+	/**
+	 * Stream mode: shows the sources of SNT's big viewer (BVV or BDV) in BVB, with their colors and display ranges.
+	 * The sources themselves are shared, so their data is not loaded twice. Links BVB's timepoint with that viewer's
+	 * (and so with SNT's frame).
+	 *
+	 * @return true if sources were added
+	 */
+	public boolean showStreamedData() {
+		final AbstractBigViewer viewer = (snt == null || snt.getUI() == null) ? null : snt.getUI().getActiveBigViewer();
+		final bdv.viewer.SynchronizedViewerState state = (viewer == null || viewer.isDisposed()) ? null : viewer.getViewerState();
+		if (state == null) {
+			SNTUtils.log("BVB: no streamed data to show (no BVV/BDV viewer open)");
+			return false;
+		}
+		final List<SourceAndConverter<?>> sacs = new ArrayList<>(state.getSources());
+		if (sacs.isEmpty()) return false;
+		final BigVolumeBrowser b = show();
+		final String path = viewer.getPrimarySourcePath();
+		final String name = (path == null || path.isBlank()) ? "SNT Stream data" : SNTUtils.getLastElement(path);
+		// BVB adds a list of sources of one pixel type at a time
+		final Map<Class<?>, List<SourceAndConverter<?>>> byType = new LinkedHashMap<>();
+		for (final SourceAndConverter<?> sac : sacs)
+			byType.computeIfAbsent(sac.getSpimSource().getType().getClass(), k -> new ArrayList<>()).add(sac);
+		boolean any = false;
+		for (final List<SourceAndConverter<?>> group : byType.values()) {
+			final List<bdv.viewer.Source<?>> srcs = new ArrayList<>();
+			final List<String> names = new ArrayList<>();
+			for (final SourceAndConverter<?> sac : group) {
+				srcs.add(sac.getSpimSource());
+				names.add(sac.getSpimSource().getName());
+			}
+			final ValuePair<AbstractSpimData<?>, List<BvvStackSource<?>>> added;
+			try {
+				added = onEDT(() -> b.addSourcesList(srcs, name, names, b.dataTreeModel.getIconZarr()));
+			} catch (final RuntimeException ex) {
+				SNTUtils.log("BVB: could not show " + names + ": " + ex.getMessage());
+				continue;
+			}
+			if (added == null) continue;
+			any = true;
+			imageSources.addAll(added.getB());
+			for (int i = 0; i < group.size() && i < added.getB().size(); i++) {
+				if (!(group.get(i).getConverter() instanceof net.imglib2.display.ColorConverter cc)) continue;
+				final BvvStackSource<?> bs = added.getB().get(i);
+				bs.setDisplayRangeBounds(Math.min(0, cc.getMin()), Math.max(cc.getMax(), bs.getConverterSetups().get(0).getDisplayRangeMax()));
+				bs.setDisplayRange(cc.getMin(), cc.getMax());
+				if (cc.supportsColor()) bs.setColor(cc.getColor());
+			}
+		}
+		if (any) linkStreamViewer(viewer);
+		return any;
 	}
 
 	/**
@@ -278,6 +333,7 @@ public class Bvb {
 	public void dispose() {
 		listenToBookmarks(false);
 		listenToFrames(false);
+		unlinkStreamViewer();
 		final BigVolumeBrowser b = bvb;
 		if (b != null && !b.isClosed()) SwingUtilities.invokeLater(b::shutDownAll);
 	}
@@ -494,8 +550,40 @@ public class Bvb {
 		});
 	}
 
-	/** BVB → SNT: shows BVB's timepoint (0-based) in SNT's image window if it differs. */
+	/** Stream mode: SNT's big viewer whose timepoint is linked with BVB's, and its listener */
+	private AbstractBigViewer streamViewer;
+	private final bdv.viewer.ViewerStateChangeListener streamListener = change -> {
+		if (change != bdv.viewer.ViewerStateChange.CURRENT_TIMEPOINT_CHANGED) return;
+		final AbstractBigViewer v = streamViewer;
+		if (v != null && !v.isDisposed()) setBVBTimepoint(v.getViewerState().getCurrentTimepoint());
+	};
+
+	/** Stream mode: links BVB's timepoint with the viewer's, both ways (SNT's frame follows that viewer). */
+	private synchronized void linkStreamViewer(final AbstractBigViewer viewer) {
+		unlinkStreamViewer();
+		streamViewer = viewer;
+		final bdv.viewer.SynchronizedViewerState state = viewer.getViewerState();
+		state.changeListeners().add(streamListener);
+		setBVBTimepoint(state.getCurrentTimepoint());
+	}
+
+	private synchronized void unlinkStreamViewer() {
+		final AbstractBigViewer v = streamViewer;
+		streamViewer = null;
+		if (v != null && v.getViewerState() != null) v.getViewerState().changeListeners().remove(streamListener);
+	}
+
+	/** BVB → SNT: shows BVB's timepoint (0-based) in SNT's image window, or in its big viewer in stream mode. */
 	private void setImageFrame(final int t) {
+		final AbstractBigViewer v = streamViewer;
+		if (v != null && !v.isDisposed()) {
+			final bdv.viewer.SynchronizedViewerState state = v.getViewerState();
+			if (state.getCurrentTimepoint() != t && t < state.getNumTimepoints())
+				SwingUtilities.invokeLater(() -> {
+					if (state.getCurrentTimepoint() != t) state.setCurrentTimepoint(t);
+				});
+			return;
+		}
 		final ImagePlus imp = linkedImage();
 		if (imp == null || t + 1 == imp.getT() || t + 1 > imp.getNFrames()) return;
 		SwingUtilities.invokeLater(() -> {
@@ -569,6 +657,11 @@ public class Bvb {
 
 	private boolean isTimeLapse() {
 		if (snt == null) return false;
+		if (snt.isStreamMode()) {
+			final AbstractBigViewer viewer = (snt.getUI() == null) ? null : snt.getUI().getActiveBigViewer();
+			final bdv.viewer.SynchronizedViewerState state = (viewer == null || viewer.isDisposed()) ? null : viewer.getViewerState();
+			return state != null && state.getNumTimepoints() > 1;
+		}
 		final ImagePlus imp = snt.getImagePlus();
 		return imp != null && imp.getNFrames() > 1;
 	}
@@ -725,6 +818,7 @@ public class Bvb {
 			}
 			listenToBookmarks(false);
 			listenToFrames(false);
+			unlinkStreamViewer();
 		}
 	}
 }
