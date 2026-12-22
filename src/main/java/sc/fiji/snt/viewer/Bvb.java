@@ -41,17 +41,23 @@ import javax.swing.SwingUtilities;
 
 import bvb.core.BVBHost;
 import bvb.core.BigVolumeBrowser;
+import bvb.scene.VisSpots;
+import bvb.shapes.BasicShape;
 import bvb.shapes.SkeletonData;
 import bvb.shapes.SkeletonShape;
+import bvb.shapes.Spots;
+import net.imglib2.RealPoint;
 import bvvpg.vistools.BvvStackSource;
 import mpicbg.spim.data.generic.AbstractSpimData;
 import net.imglib2.util.ValuePair;
 import ij.ImagePlus;
+import sc.fiji.snt.BookmarkManager;
 import sc.fiji.snt.Path;
 import sc.fiji.snt.SNT;
 import sc.fiji.snt.SNTPrefs;
 import sc.fiji.snt.SNTUtils;
 import sc.fiji.snt.Tree;
+import sc.fiji.snt.util.SNTPoint;
 
 /**
  * Shows SNT's image and reconstructions in BigVolumeBrowser (BVB) and keeps them up to date with the Path Manager
@@ -78,6 +84,13 @@ public class Bvb {
 	private final List<BvvStackSource<?>> imageSources = new java.util.concurrent.CopyOnWriteArrayList<>();
 	/** Trees added with {@link #addTree(Tree)} (not from the Path Manager), by label. */
 	private final Map<String, Tree> standaloneTrees = new LinkedHashMap<>();
+	/** Spot layers (SNT's bookmarks, script annotations) by name: one {@link Spots} per frame. */
+	private final Map<String, List<Spots>> spotLayers = new LinkedHashMap<>();
+	/** Name of the spot layer that shows SNT's Bookmark Manager */
+	public static final String BOOKMARKS_LAYER = "SNT bookmarks";
+	private Runnable bookmarkListener;
+	private final java.util.concurrent.atomic.AtomicBoolean bookmarkSyncPending = new java.util.concurrent.atomic.AtomicBoolean();
+	private double defaultMarkerRadius = -1;
 
 	/** A shown skeleton and what it was built from, to tell geometry changes from colour-only ones. */
 	private static class Rendered {
@@ -115,9 +128,13 @@ public class Bvb {
 		if (bvb == null || bvb.isClosed()) {
 			rendered.clear();
 			imageSources.clear();
+			synchronized (spotLayers) {
+				spotLayers.clear();
+			}
 			final BigVolumeBrowser newBvb = new BigVolumeBrowser();
 			newBvb.startBVB(TITLE, host);
 			bvb = newBvb;
+			listenToBookmarks(true);
 		}
 		return bvb;
 	}
@@ -137,6 +154,16 @@ public class Bvb {
 	public void toFront() {
 		final BigVolumeBrowser b = getBVB();
 		if (b != null) SwingUtilities.invokeLater(() -> b.bvvFrame.toFront());
+	}
+
+	/**
+	 * Syncs everything shown from SNT: the paths of the Path Manager and the bookmarks.
+	 */
+	public void sync() {
+		if (snt == null)
+			throw new IllegalArgumentException("Only available in SNT-tethered instances");
+		syncPathManagerList();
+		syncBookmarks();
 	}
 
 	/** @return the SNT instance this viewer is tethered to, or null */
@@ -251,8 +278,187 @@ public class Bvb {
 
 	/** Closes the BVB window. */
 	public void dispose() {
+		listenToBookmarks(false);
 		final BigVolumeBrowser b = bvb;
 		if (b != null && !b.isClosed()) SwingUtilities.invokeLater(b::shutDownAll);
+	}
+
+	/**
+	 * Shows the bookmarks of SNT's Bookmark Manager as spots (layer {@value #BOOKMARKS_LAYER}).
+	 * Called automatically when bookmarks change while BVB is open.
+	 *
+	 * @return the number of bookmarks shown
+	 */
+	public int syncBookmarks() {
+		final BookmarkManager manager = bookmarkManager();
+		if (manager == null) return 0;
+		final List<BookmarkManager.Marker> markers = onEDT(manager::getMarkers);
+		if (markers == null) return 0;
+		final List<SNTPoint> points = new ArrayList<>(markers.size());
+		final List<Float> radii = new ArrayList<>(markers.size());
+		final List<Color> colors = new ArrayList<>(markers.size());
+		final List<Integer> frames = new ArrayList<>(markers.size());
+		for (final BookmarkManager.Marker m : markers) {
+			points.add(new sc.fiji.snt.util.PointInImage(m.x(), m.y(), m.z()));
+			radii.add(m.size()); // 0: default radius
+			colors.add(m.color()); // null: default color
+			frames.add(m.frame());
+		}
+		setAnnotations(BOOKMARKS_LAYER, points, radii, colors, frames);
+		return markers.size();
+	}
+
+	/**
+	 * Shows points as spheres, as a named layer that replaces any earlier layer of that name.
+	 *
+	 * @param layer  the layer's name (its group in BVB's data panel)
+	 * @param points the centres, in world (calibrated) coordinates
+	 * @param radius the sphere radius in world units, or 0 for {@link #getDefaultMarkerRadius()}
+	 * @param color  the color, or null for yellow
+	 */
+	public void setAnnotations(final String layer, final Collection<? extends SNTPoint> points, final float radius,
+			final Color color) {
+		final int n = points.size();
+		setAnnotations(layer, new ArrayList<>(points), java.util.Collections.nCopies(n, radius),
+				java.util.Collections.nCopies(n, color), null);
+	}
+
+	/**
+	 * Shows points as spheres, as a named layer that replaces any earlier layer of that name. With a time-lapse
+	 * image, each point is shown only at its frame; otherwise points are shown at all timepoints.
+	 *
+	 * @param layer  the layer's name (its group in BVB's data panel)
+	 * @param points the centres, in world (calibrated) coordinates
+	 * @param radii  one radius per point, in world units (0: {@link #getDefaultMarkerRadius()}), or null for
+	 *               the default radius
+	 * @param colors one color per point (null entries: yellow), or null for yellow
+	 * @param frames one frame per point (1-based), or null to show the points at all timepoints
+	 */
+	public synchronized void setAnnotations(final String layer, final List<? extends SNTPoint> points,
+			final List<Float> radii, final List<Color> colors, final List<Integer> frames) {
+		final BigVolumeBrowser b = show();
+		final boolean timeLapse = frames != null && isTimeLapse();
+		final Map<Integer, List<Integer>> byFrame = new TreeMap<>(); // frame (or -1) -> point indices
+		for (int i = 0; i < points.size(); i++) {
+			if (points.get(i) == null) continue;
+			final int frame = timeLapse ? Math.max(1, frames.get(i)) : -1;
+			byFrame.computeIfAbsent(frame, k -> new ArrayList<>()).add(i);
+		}
+		final double defRadius = getDefaultMarkerRadius();
+		final List<Spots> shapes = new ArrayList<>();
+		byFrame.forEach((frame, idx) -> {
+			final List<RealPoint> centres = new ArrayList<>(idx.size());
+			final float[] diameters = new float[idx.size()];
+			final float[] rgba = new float[idx.size() * 4];
+			for (int k = 0; k < idx.size(); k++) {
+				final int i = idx.get(k);
+				final SNTPoint p = points.get(i);
+				centres.add(new RealPoint(p.getX(), p.getY(), p.getZ()));
+				final float r = (radii == null || radii.get(i) == null || radii.get(i) <= 0) ? (float) defRadius : radii.get(i);
+				diameters[k] = 2 * r;
+				final Color c = (colors == null || colors.get(i) == null) ? Color.YELLOW : colors.get(i);
+				rgba[k * 4] = c.getRed() / 255f;
+				rgba[k * 4 + 1] = c.getGreen() / 255f;
+				rgba[k * 4 + 2] = c.getBlue() / 255f;
+				rgba[k * 4 + 3] = c.getAlpha() / 255f;
+			}
+			final Spots spots = new Spots((float) (2 * defRadius), Color.YELLOW, VisSpots.SHAPE_ROUND, VisSpots.RENDER_FILLED);
+			spots.setPoints(centres, diameters, null);
+			spots.setColors(rgba);
+			spots.setPointShade(VisSpots.SHADE_INDIVIDUAL);
+			spots.setName((frame < 0) ? layer : layer + " [t" + frame + "]");
+			if (frame > 0) spots.setTimePoint(frame - 1);
+			shapes.add(spots);
+		});
+		synchronized (spotLayers) {
+			final List<Spots> old = spotLayers.remove(layer);
+			onEDT(() -> {
+				if (old != null) b.removeShapes(old);
+				if (!shapes.isEmpty()) b.addShapes(new ArrayList<BasicShape>(shapes), layer, false);
+				return null;
+			});
+			if (!shapes.isEmpty()) spotLayers.put(layer, shapes);
+		}
+		b.repaintBVV();
+	}
+
+	/**
+	 * Removes a layer added with {@code setAnnotations}.
+	 *
+	 * @param layer the layer's name
+	 * @return true if the layer existed
+	 */
+	public boolean removeAnnotations(final String layer) {
+		final List<Spots> old;
+		synchronized (spotLayers) {
+			old = spotLayers.remove(layer);
+		}
+		final BigVolumeBrowser b = getBVB();
+		if (old != null && b != null) {
+			b.removeShapes(old);
+			b.repaintBVV();
+		}
+		return old != null;
+	}
+
+	/** @return the spot layers shown (bookmarks and annotations), by name: one {@link Spots} per frame */
+	public Map<String, List<Spots>> getAnnotations() {
+		synchronized (spotLayers) {
+			final Map<String, List<Spots>> out = new LinkedHashMap<>();
+			spotLayers.forEach((k, v) -> out.put(k, new ArrayList<>(v)));
+			return out;
+		}
+	}
+
+	/**
+	 * @return the sphere radius used for bookmarks and annotations without a size, in world units: by default
+	 *         five times the smallest voxel size of SNT's image (1 without an image)
+	 */
+	public double getDefaultMarkerRadius() {
+		if (defaultMarkerRadius > 0) return defaultMarkerRadius;
+		if (snt == null) return 1;
+		final double min = Math.min(snt.getPixelWidth(), Math.min(snt.getPixelHeight(), snt.getPixelDepth()));
+		return (min > 0 && Double.isFinite(min)) ? 5 * min : 1;
+	}
+
+	/**
+	 * Sets the sphere radius used for bookmarks and annotations without a size. Applies to layers set afterwards.
+	 *
+	 * @param radius in world units; 0 or less restores the default
+	 */
+	public void setDefaultMarkerRadius(final double radius) {
+		defaultMarkerRadius = radius;
+	}
+
+	private BookmarkManager bookmarkManager() {
+		return (snt == null || snt.getUI() == null) ? null : snt.getUI().getBookmarkManager();
+	}
+
+	/** Follows (or stops following) the Bookmark Manager while BVB is open. */
+	private void listenToBookmarks(final boolean listen) {
+		final BookmarkManager manager = bookmarkManager();
+		if (manager == null) return;
+		SwingUtilities.invokeLater(() -> {
+			if (bookmarkListener != null) manager.removeChangeListener(bookmarkListener);
+			bookmarkListener = null;
+			if (!listen) return;
+			bookmarkListener = this::requestBookmarkSync;
+			manager.addChangeListener(bookmarkListener);
+		});
+	}
+
+	/** Syncs bookmarks on a background thread, once for a burst of changes (e.g. loading a file). */
+	private void requestBookmarkSync() {
+		if (!isOpen() || !bookmarkSyncPending.compareAndSet(false, true)) return;
+		new Thread(() -> {
+			try {
+				Thread.sleep(100);
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+			bookmarkSyncPending.set(false);
+			if (isOpen()) syncBookmarks();
+		}, "SNT BVB bookmarks").start();
 	}
 
 	private synchronized void sync(final Map<String, Tree> trees) {
@@ -437,8 +643,8 @@ public class Bvb {
 			if (snt == null) return;
 			final JPanel panel = new JPanel(new FlowLayout(FlowLayout.LEFT));
 			final JButton sync = new JButton("Sync with SNT");
-			sync.setToolTipText("Reload the paths of SNT's Path Manager");
-			sync.addActionListener(e -> new Thread(Bvb.this::syncPathManagerList, "SNT BVB sync").start());
+			sync.setToolTipText("Reload the paths of SNT's Path Manager and its bookmarks");
+			sync.addActionListener(e -> new Thread(Bvb.this::sync, "SNT BVB sync").start());
 			panel.add(sync);
 			b.addCard("SNT", panel, true);
 		}
@@ -453,6 +659,10 @@ public class Bvb {
 			synchronized (rendered) {
 				rendered.clear();
 			}
+			synchronized (spotLayers) {
+				spotLayers.clear();
+			}
+			listenToBookmarks(false);
 		}
 	}
 }

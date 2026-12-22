@@ -3488,6 +3488,7 @@ public class SNTUI extends JDialog {
                     viewer.show();
                     viewer.showSNTImage();
                     if (pathAndFillManager.size() > 0) viewer.syncPathManagerList();
+                    viewer.syncBookmarks();
                     return viewer;
                 }
 
@@ -3514,7 +3515,7 @@ public class SNTUI extends JDialog {
                 return;
             }
             final Bvb viewer = bvbSNT;
-            new Thread(viewer::syncPathManagerList, "SNT BVB sync").start();
+            new Thread(viewer::sync, "SNT BVB sync").start();
             final String msg = (pathAndFillManager.size() == 0) ? "There are no traced paths" : "BigVolumeBrowser synchronized";
             showStatus(msg, true);
         });

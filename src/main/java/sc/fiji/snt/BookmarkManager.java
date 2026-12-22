@@ -2151,6 +2151,57 @@ public class BookmarkManager {
     }
 
     /**
+     * A bookmark/marker as plain values, for viewers outside this package (e.g. BigVolumeBrowser).
+     *
+     * @param label   the bookmark's label
+     * @param x       world (calibrated) x-coordinate
+     * @param y       world (calibrated) y-coordinate
+     * @param z       world (calibrated) z-coordinate
+     * @param color   the bookmark's color, or null if none was set
+     * @param size    sphere radius in world units, or 0 to use the viewer's default
+     * @param channel the channel (1-based)
+     * @param frame   the frame/timepoint (1-based)
+     */
+    public record Marker(String label, double x, double y, double z, Color color, float size, int channel, int frame) {}
+
+    /**
+     * Returns all bookmarks/markers as plain values, in table (model) order.
+     *
+     * @return a new list, one entry per bookmark
+     */
+    public List<Marker> getMarkers() {
+        final List<Marker> out = new ArrayList<>();
+        for (final Bookmark b : model.getDataList())
+            out.add(new Marker(b.label, b.x, b.y, b.z, b.getColor(), b.size, b.c, b.t));
+        return out;
+    }
+
+    private final Map<Runnable, javax.swing.event.TableModelListener> changeListeners = new IdentityHashMap<>();
+
+    /**
+     * Adds a listener called after every change to the bookmark list (additions, deletions, edits of
+     * labels, colors, sizes or positions, reordering). It is called on the Swing thread.
+     *
+     * @param listener the listener
+     */
+    public void addChangeListener(final Runnable listener) {
+        if (listener == null || changeListeners.containsKey(listener)) return;
+        final javax.swing.event.TableModelListener l = e -> listener.run();
+        changeListeners.put(listener, l);
+        model.addTableModelListener(l);
+    }
+
+    /**
+     * Removes a listener added with {@link #addChangeListener(Runnable)}.
+     *
+     * @param listener the listener
+     */
+    public void removeChangeListener(final Runnable listener) {
+        final javax.swing.event.TableModelListener l = changeListeners.remove(listener);
+        if (l != null) model.removeTableModelListener(l);
+    }
+
+    /**
      * Returns the position of the most recently added bookmark/marker, in spatially calibrated
      * ("world") coordinates (canonical storage format).
      * <p>
