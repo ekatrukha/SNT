@@ -50,6 +50,7 @@ import net.imglib2.RealPoint;
 import bvvpg.vistools.BvvStackSource;
 import mpicbg.spim.data.generic.AbstractSpimData;
 import net.imglib2.util.ValuePair;
+import ij.ImageListener;
 import ij.ImagePlus;
 import sc.fiji.snt.BookmarkManager;
 import sc.fiji.snt.Path;
@@ -135,6 +136,7 @@ public class Bvb {
 			newBvb.startBVB(TITLE, host);
 			bvb = newBvb;
 			listenToBookmarks(true);
+			listenToFrames(true);
 		}
 		return bvb;
 	}
@@ -197,12 +199,8 @@ public class Bvb {
 		final BigVolumeBrowser b = show();
 		final ValuePair<AbstractSpimData<?>, List<BvvStackSource<?>>> added = onEDT(() -> b.addImagePlus(imp));
 		if (added != null) imageSources.addAll(added.getB());
-		if (added != null && snt != null && imp.getNFrames() > 1) {
-			final int t = snt.getFrame() - 1;
-			SwingUtilities.invokeLater(() -> {
-				if (b.bvvViewer != null) b.bvvViewer.setTimepoint(t);
-			});
-		}
+		// start at the frame shown in SNT's image window (then linked both ways, see listenToFrames)
+		if (added != null && imp == linkedImage()) setBVBTimepoint(imp.getT() - 1);
 		return added != null;
 	}
 
@@ -279,6 +277,7 @@ public class Bvb {
 	/** Closes the BVB window. */
 	public void dispose() {
 		listenToBookmarks(false);
+		listenToFrames(false);
 		final BigVolumeBrowser b = bvb;
 		if (b != null && !b.isClosed()) SwingUtilities.invokeLater(b::shutDownAll);
 	}
@@ -444,6 +443,63 @@ public class Bvb {
 			if (!listen) return;
 			bookmarkListener = this::requestBookmarkSync;
 			manager.addChangeListener(bookmarkListener);
+		});
+	}
+
+	/**
+	 * Timepoint link, both ways, for SNT's time-lapse image: moving the T slider of SNT's image window moves BVB's
+	 * time slider, and moving BVB's slider moves the image window's T slider (as if the user did it: SNT's frame for
+	 * tracing changes as usual, when a path is started there or with "Change C,T").
+	 */
+	private final ImageListener frameListener = new ImageListener() {
+		@Override
+		public void imageOpened(final ImagePlus imp) {
+		}
+
+		@Override
+		public void imageClosed(final ImagePlus imp) {
+		}
+
+		@Override
+		public void imageUpdated(final ImagePlus imp) {
+			if (imp != null && imp == linkedImage()) setBVBTimepoint(imp.getT() - 1);
+		}
+	};
+	private boolean listeningToFrames;
+
+	private void listenToFrames(final boolean listen) {
+		if (snt == null) return;
+		synchronized (frameListener) {
+			if (listen && !listeningToFrames) ImagePlus.addImageListener(frameListener);
+			else if (!listen && listeningToFrames) ImagePlus.removeImageListener(frameListener);
+			listeningToFrames = listen;
+		}
+	}
+
+	/** @return SNT's image if it is a time-lapse, otherwise null (nothing to link) */
+	private ImagePlus linkedImage() {
+		if (snt == null) return null;
+		final ImagePlus imp = snt.getImagePlus();
+		return (imp != null && imp.getNFrames() > 1) ? imp : null;
+	}
+
+	/** SNT → BVB: sets BVB's timepoint (0-based) if it differs. */
+	private void setBVBTimepoint(final int t) {
+		final BigVolumeBrowser b = getBVB();
+		if (b == null || t < 0) return;
+		SwingUtilities.invokeLater(() -> {
+			if (b.bvvViewer != null && b.bvvViewer.state().getCurrentTimepoint() != t
+					&& t < b.bvvViewer.state().getNumTimepoints())
+				b.bvvViewer.setTimepoint(t);
+		});
+	}
+
+	/** BVB → SNT: shows BVB's timepoint (0-based) in SNT's image window if it differs. */
+	private void setImageFrame(final int t) {
+		final ImagePlus imp = linkedImage();
+		if (imp == null || t + 1 == imp.getT() || t + 1 > imp.getNFrames()) return;
+		SwingUtilities.invokeLater(() -> {
+			if (imp.getT() != t + 1) imp.setT(t + 1);
 		});
 	}
 
@@ -650,6 +706,11 @@ public class Bvb {
 		}
 
 		@Override
+		public void timePointChanged(final int timePoint) {
+			setImageFrame(timePoint);
+		}
+
+		@Override
 		public void bvbRestarted() {
 			// skeletons are kept by BVB across restarts, nothing to do
 		}
@@ -663,6 +724,7 @@ public class Bvb {
 				spotLayers.clear();
 			}
 			listenToBookmarks(false);
+			listenToFrames(false);
 		}
 	}
 }
