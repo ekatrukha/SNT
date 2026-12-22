@@ -289,9 +289,48 @@ public class Bvb {
 			throw new IllegalArgumentException("Only available in SNT-tethered instances");
 		final Collection<Tree> trees = snt.getPathAndFillManager().getTrees();
 		final Map<String, Tree> byLabel = new LinkedHashMap<>(standaloneTrees);
-		for (final Tree tree : trees) byLabel.put(label(tree), tree);
+		// SNT's display options: a tree isolated in the Path Manager ("Hide others"), "Only selected paths"
+		final int isolated = snt.isTreeIsolationActive() ? snt.getIsolatedTreeID() : -1;
+		final boolean onlySelected = snt.isOnlySelectedPathsVisible();
+		for (final Tree tree : trees) {
+			if (isolated != -1 && tree.getTreeID() != isolated) continue;
+			if (!onlySelected) {
+				byLabel.put(label(tree), tree);
+				continue;
+			}
+			final List<Path> selected = new ArrayList<>();
+			for (final Path p : tree.list()) if (p.isSelected()) selected.add(p);
+			if (selected.isEmpty()) continue;
+			final Tree shown = new Tree(selected);
+			shown.setLabel(label(tree));
+			byLabel.put(label(tree), shown);
+		}
 		sync(byLabel);
+		// "Only active C/T position" also decides whether bookmarks are shown per frame
+		final boolean byFrame = showPerFrame();
+		if (lastShowPerFrame != null && lastShowPerFrame != byFrame) syncBookmarks();
+		lastShowPerFrame = byFrame;
 		return !trees.isEmpty();
+	}
+
+	private volatile Boolean lastShowPerFrame;
+	private final java.util.concurrent.atomic.AtomicBoolean pathSyncPending = new java.util.concurrent.atomic.AtomicBoolean();
+
+	/**
+	 * Syncs the paths of the Path Manager on a background thread, once for a burst of requests (SNT asks after
+	 * every change: edits, selection, display options). Does nothing if BVB is not open.
+	 */
+	public void requestSync() {
+		if (snt == null || !isOpen() || !pathSyncPending.compareAndSet(false, true)) return;
+		new Thread(() -> {
+			try {
+				Thread.sleep(50);
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+			pathSyncPending.set(false);
+			if (isOpen()) syncPathManagerList();
+		}, "SNT BVB sync").start();
 	}
 
 	/**
@@ -379,8 +418,9 @@ public class Bvb {
 	}
 
 	/**
-	 * Shows points as spheres, as a named layer that replaces any earlier layer of that name. With a time-lapse
-	 * image, each point is shown only at its frame; otherwise points are shown at all timepoints.
+	 * Shows points as spheres, as a named layer that replaces any earlier layer of that name. With time-lapse data
+	 * and SNT's "Only active C/T position" option on, each point is shown only at its frame; otherwise at all
+	 * timepoints.
 	 *
 	 * @param layer  the layer's name (its group in BVB's data panel)
 	 * @param points the centres, in world (calibrated) coordinates
@@ -392,7 +432,7 @@ public class Bvb {
 	public synchronized void setAnnotations(final String layer, final List<? extends SNTPoint> points,
 			final List<Float> radii, final List<Color> colors, final List<Integer> frames) {
 		final BigVolumeBrowser b = show();
-		final boolean timeLapse = frames != null && isTimeLapse();
+		final boolean timeLapse = frames != null && showPerFrame();
 		final Map<Integer, List<Integer>> byFrame = new TreeMap<>(); // frame (or -1) -> point indices
 		for (int i = 0; i < points.size(); i++) {
 			if (points.get(i) == null) continue;
@@ -609,7 +649,7 @@ public class Bvb {
 		final BigVolumeBrowser b = show();
 		// one skeleton per tree, or per tree and frame for time-lapse data
 		final Map<String, Part> parts = new LinkedHashMap<>();
-		final boolean timeLapse = isTimeLapse();
+		final boolean timeLapse = showPerFrame();
 		for (final Map.Entry<String, Tree> e : trees.entrySet()) {
 			if (!timeLapse) {
 				parts.put(e.getKey(), new Part(e.getValue().list(), -1));
@@ -653,6 +693,14 @@ public class Bvb {
 			}
 		}
 		b.repaintBVV();
+	}
+
+	/**
+	 * @return whether paths and bookmarks are shown only at their own frame: for time-lapse data, when SNT's
+	 *         "Only active C/T position" option is on (as in SNT's BVV viewer); otherwise at all timepoints
+	 */
+	private boolean showPerFrame() {
+		return snt != null && snt.isShowOnlyActiveCTposPaths() && isTimeLapse();
 	}
 
 	private boolean isTimeLapse() {

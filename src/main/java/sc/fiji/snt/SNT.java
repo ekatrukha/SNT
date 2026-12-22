@@ -5764,6 +5764,8 @@ public class SNT extends MultiDThreePanes implements
 			}
 		}
 		if (includeLegacy3Dviewer) update3DViewerContents();
+		// BigVolumeBrowser also follows selection and display-option changes, which only come through here
+		if (getUI() != null && getUI().bvbSNT != null) getUI().bvbSNT.requestSync();
 	}
 
 	protected void updateNonTracingViewers() {
@@ -5774,10 +5776,7 @@ public class SNT extends MultiDThreePanes implements
 		if (getUI().sciViewSNT != null) {
 			new Thread(() -> getUI().sciViewSNT.syncPathManagerList()).start();
 		}
-		if (getUI().bvbSNT != null && getUI().bvbSNT.isOpen()) {
-			final sc.fiji.snt.viewer.Bvb bvb = getUI().bvbSNT;
-			new Thread(bvb::syncPathManagerList, "SNT BVB sync").start();
-		}
+		if (getUI().bvbSNT != null) getUI().bvbSNT.requestSync();
 	}
 
 	public void updateAllViewers() {
