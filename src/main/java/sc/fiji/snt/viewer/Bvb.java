@@ -36,6 +36,7 @@ import java.util.TreeMap;
 import java.util.function.Supplier;
 
 import javax.swing.JButton;
+import javax.swing.JComponent;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
@@ -84,6 +85,13 @@ public class Bvb {
 	private final Map<String, Rendered> rendered = new LinkedHashMap<>();
 	/** BVB sources of the images shown (one per channel). */
 	private final List<BvvStackSource<?>> imageSources = new java.util.concurrent.CopyOnWriteArrayList<>();
+	/** tracing by clicks in BVB (SNT's card), created with the first BVB window */
+	private BvbTracer tracer;
+
+	BvbTracer tracer() {
+		if (tracer == null) tracer = new BvbTracer(snt, this);
+		return tracer;
+	}
 	/** Trees added with {@link #addTree(Tree)} (not from the Path Manager), by label. */
 	private final Map<String, Tree> standaloneTrees = new LinkedHashMap<>();
 	/** Spot layers (SNT's bookmarks, script annotations) by name: one {@link Spots} per frame. */
@@ -370,6 +378,7 @@ public class Bvb {
 
 	/** Closes the BVB window. */
 	public void dispose() {
+		if (tracer != null) tracer.detach();
 		listenToBookmarks(false);
 		listenToFrames(false);
 		unlinkStreamViewer();
@@ -838,12 +847,26 @@ public class Bvb {
 		@Override
 		public void install(final BigVolumeBrowser b) {
 			if (snt == null) return;
-			final JPanel panel = new JPanel(new FlowLayout(FlowLayout.LEFT));
+			final JPanel syncRow = new JPanel(new FlowLayout(FlowLayout.LEFT));
 			final JButton sync = new JButton("Sync with SNT");
 			sync.setToolTipText("Reload the paths of SNT's Path Manager and its bookmarks");
 			sync.addActionListener(e -> new Thread(Bvb.this::sync, "SNT BVB sync").start());
-			panel.add(sync);
+			syncRow.add(sync);
+			final JPanel panel = new JPanel();
+			panel.setLayout(new javax.swing.BoxLayout(panel, javax.swing.BoxLayout.Y_AXIS));
+			final JComponent tracing = tracer().controls();
+			tracing.setAlignmentX(0f);
+			syncRow.setAlignmentX(0f);
+			panel.add(tracing);
+			panel.add(syncRow);
 			b.addCard("SNT", panel, true);
+			// clicks on the canvas trace (the canvas is new after a restart)
+			tracer().attach(b);
+		}
+
+		@Override
+		public String getRestartBlockReason() {
+			return tracer == null ? null : tracer.restartBlockReason();
 		}
 
 		@Override
@@ -858,6 +881,7 @@ public class Bvb {
 
 		@Override
 		public void bvbClosed() {
+			if (tracer != null) tracer.detach();
 			synchronized (rendered) {
 				rendered.clear();
 			}
