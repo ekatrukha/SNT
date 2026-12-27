@@ -108,8 +108,11 @@ class BvbTracer extends MouseAdapter {
 
 	// ---- controls in SNT's card ----
 
-	/** icon size of the main buttons, as in SNT's BVV toolbar */
-	private static final float ICON_SCALE = 1.1f;
+	/**
+	 * icon sizes: those of SNT's BVV toolbar (1.1 for the main buttons, 0.9 for the status row), 20% larger to
+	 * match the size of BVB's own icons
+	 */
+	static final float ICON_SCALE = 1.1f * 1.2f, SMALL_ICON_SCALE = .9f * 1.2f;
 
 	/**
 	 * SNT's card, laid out like the "SNT Controls" card of SNT's BVV viewer: a flat toolbar with the tracing
@@ -141,15 +144,15 @@ class BvbTracer extends MouseAdapter {
 	private JComponent statusRow() {
 		final JToolBar row = new JToolBar();
 		row.setFloatable(false);
-		row.add(actionButton(IconFactory.GLYPH.UNDO, .9f, "Undo the last segment", this::undoLastSegment));
-		row.add(actionButton(IconFactory.GLYPH.CHECK_DOUBLE, .9f, "Finish the path (or double-click)", this::finishPath));
-		row.add(actionButton(IconFactory.GLYPH.TRASH, .9f, "Discard the path in progress", this::discardPath));
+		row.add(actionButton(IconFactory.GLYPH.UNDO, SMALL_ICON_SCALE, "Undo the last segment", this::undoLastSegment));
+		row.add(actionButton(IconFactory.GLYPH.CHECK_DOUBLE, SMALL_ICON_SCALE, "Finish the path (or double-click)", this::finishPath));
+		row.add(actionButton(IconFactory.GLYPH.TRASH, SMALL_ICON_SCALE, "Discard the path in progress", this::discardPath));
 		row.addSeparator();
 		status = new JProgressBar();
 		status.setStringPainted(true);
 		status.setString("");
 		row.add(status);
-		cancel = actionButton(IconFactory.GLYPH.CIRCLE_XMARK, 1f, "<html>Interactive tracing:<br>Cancel the current search", this::cancelSearch);
+		cancel = actionButton(IconFactory.GLYPH.CIRCLE_XMARK, SMALL_ICON_SCALE, "<html>Interactive tracing:<br>Cancel the current search", this::cancelSearch);
 		cancel.setEnabled(false);
 		row.add(cancel);
 		return row;

@@ -847,7 +847,7 @@ public class Bvb {
 		public void install(final BigVolumeBrowser b) {
 			if (snt == null) return;
 			// sync: as the sync button of SNT's BVV viewer (icon a bit smaller, it looks large)
-			final JButton sync = BvbTracer.actionButton(IconFactory.GLYPH.SYNC, 1.1f * .9f,
+			final JButton sync = BvbTracer.actionButton(IconFactory.GLYPH.SYNC, BvbTracer.ICON_SCALE * .9f,
 					"Sync with SNT: reload the paths of the Path Manager and the bookmarks",
 					() -> new Thread(Bvb.this::sync, "SNT BVB sync").start());
 			final JComponent panel = tracer().controls(sync);
