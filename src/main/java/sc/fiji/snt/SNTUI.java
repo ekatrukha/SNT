@@ -547,8 +547,9 @@ public class SNTUI extends JDialog {
         c3.gridy++;
         InternalUtils.addSeparatorWithURL(tab3, "BigVolumeBrowser:", false, false, c3);
         ++c3.gridy;
-        final String msgBvb = "BigVolumeBrowser (BVB) shows images, meshes and reconstructions (as tubes or " +
-                "centre lines) with GPU volume rendering, and follows Path Manager changes. Discrete graphics card recommended.";
+        // as long as the BDV and BVV texts (3 lines), so the logo fills its row as theirs do
+        final String msgBvb = "BigVolumeBrowser (BVB) renders images, meshes and reconstructions on the GPU, " +
+                "and traces paths by clicking in 3D. Discrete graphics card recommended.";
         tab3.add(GuiUtils.longSmallMsg(msgBvb, "bvb-logo.svg", true, tab3), c3);
         c3.gridy++;
         tab3.add(bvbPanel(viewerPanelBuilder), c3);
