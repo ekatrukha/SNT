@@ -23,8 +23,8 @@
 
 package sc.fiji.snt.viewer;
 
+import java.awt.BorderLayout;
 import java.awt.Color;
-import java.awt.FlowLayout;
 import java.awt.Point;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
@@ -34,13 +34,14 @@ import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.Future;
 
-import javax.swing.BoxLayout;
+import javax.swing.Box;
 import javax.swing.ButtonGroup;
 import javax.swing.JButton;
 import javax.swing.JComponent;
-import javax.swing.JLabel;
 import javax.swing.JPanel;
+import javax.swing.JProgressBar;
 import javax.swing.JToggleButton;
+import javax.swing.JToolBar;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
 
@@ -97,7 +98,8 @@ class BvbTracer extends MouseAdapter {
 	private Point pressPoint;
 	private boolean pressAltDown;
 	private BigVolumeBrowser attachedTo;
-	private JLabel status;
+	private JProgressBar status;
+	private JButton cancel;
 
 	BvbTracer(final SNT snt, final Bvb viewer) {
 		this.snt = snt;
@@ -106,31 +108,57 @@ class BvbTracer extends MouseAdapter {
 
 	// ---- controls in SNT's card ----
 
-	/** tracing mode buttons (no tracing, manual, interactive), finish, undo and discard, and a status line */
-	JComponent controls() {
-		final JPanel buttons = new JPanel(new FlowLayout(FlowLayout.LEFT, 2, 2));
+	/** icon size of the main buttons, as in SNT's BVV toolbar */
+	private static final float ICON_SCALE = 1.1f;
+
+	/**
+	 * SNT's card, laid out like the "SNT Controls" card of SNT's BVV viewer: a flat toolbar with the tracing
+	 * modes on the left and the given buttons (sync) on the right, and below it a row with undo, finish and
+	 * discard, the tracing status and a cancel button for the search.
+	 *
+	 * @param trailing buttons for the right end of the toolbar
+	 */
+	JComponent controls(final JComponent... trailing) {
+		final JToolBar modes = AbstractBigViewer.createToolbar();
+		modes.setFloatable(false);
 		final ButtonGroup group = new ButtonGroup();
-		buttons.add(modeButton(group, Mode.NONE, IconFactory.GLYPH.HAND, "No tracing: clicks rotate and select"));
-		buttons.add(modeButton(group, Mode.MANUAL, IconFactory.GLYPH.PEN, "<html>Manual tracing: click to add straight segments,<br>"
+		modes.add(modeButton(group, Mode.NONE, IconFactory.GLYPH.HAND, "No tracing: clicks rotate and select"));
+		modes.add(modeButton(group, Mode.MANUAL, IconFactory.GLYPH.PEN, "<html>Manual tracing: click to add straight segments,<br>"
 				+ "double-click to finish, Alt+click on a path to branch from it"));
-		buttons.add(modeButton(group, Mode.INTERACTIVE, IconFactory.GLYPH.ROUTE, "<html>Interactive tracing: click to add segments traced by SNT's search,<br>"
+		modes.add(modeButton(group, Mode.INTERACTIVE, IconFactory.GLYPH.ROUTE, "<html>Interactive tracing: click to add segments traced by SNT's search,<br>"
 				+ "double-click to finish, Alt+click on a path to branch from it"));
-		buttons.add(javax.swing.Box.createHorizontalStrut(8));
-		buttons.add(actionButton(IconFactory.GLYPH.CHECK_DOUBLE, "Finish the path (or double-click)", this::finishPath));
-		buttons.add(actionButton(IconFactory.GLYPH.UNDO, "Undo the last segment", this::undoLastSegment));
-		buttons.add(actionButton(IconFactory.GLYPH.TRASH, "Discard the path in progress", this::discardPath));
-		status = new JLabel(" ");
-		final JPanel panel = new JPanel();
-		panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
-		buttons.setAlignmentX(0f);
-		status.setAlignmentX(0f);
-		panel.add(buttons);
-		panel.add(status);
+		modes.addSeparator();
+		modes.add(Box.createHorizontalGlue());
+		modes.addSeparator();
+		for (final JComponent c : trailing) modes.add(c);
+		final JPanel panel = new JPanel(new BorderLayout());
+		panel.add(modes, BorderLayout.NORTH);
+		panel.add(statusRow(), BorderLayout.SOUTH);
 		return panel;
 	}
 
+	/** undo, finish, discard | status | cancel, as the tracing status row of SNT's BVV viewer */
+	private JComponent statusRow() {
+		final JToolBar row = new JToolBar();
+		row.setFloatable(false);
+		row.add(actionButton(IconFactory.GLYPH.UNDO, .9f, "Undo the last segment", this::undoLastSegment));
+		row.add(actionButton(IconFactory.GLYPH.CHECK_DOUBLE, .9f, "Finish the path (or double-click)", this::finishPath));
+		row.add(actionButton(IconFactory.GLYPH.TRASH, .9f, "Discard the path in progress", this::discardPath));
+		row.addSeparator();
+		status = new JProgressBar();
+		status.setStringPainted(true);
+		status.setString("");
+		row.add(status);
+		cancel = actionButton(IconFactory.GLYPH.CIRCLE_XMARK, 1f, "<html>Interactive tracing:<br>Cancel the current search", this::cancelSearch);
+		cancel.setEnabled(false);
+		row.add(cancel);
+		return row;
+	}
+
 	private JToggleButton modeButton(final ButtonGroup group, final Mode m, final IconFactory.GLYPH glyph, final String tip) {
-		final JToggleButton b = new JToggleButton(IconFactory.buttonIcon(glyph, 1.1f), mode == m);
+		final JToggleButton b = new JToggleButton();
+		IconFactory.assignIcon(b, glyph, (Color) null, ICON_SCALE);
+		b.setSelected(mode == m);
 		b.setToolTipText(tip);
 		b.setFocusable(false);
 		b.addActionListener(e -> setMode(m));
@@ -138,8 +166,10 @@ class BvbTracer extends MouseAdapter {
 		return b;
 	}
 
-	private static JButton actionButton(final IconFactory.GLYPH glyph, final String tip, final Runnable action) {
-		final JButton b = new JButton(IconFactory.buttonIcon(glyph, 1f));
+	/** a flat toolbar button with a glyph icon */
+	static JButton actionButton(final IconFactory.GLYPH glyph, final float scale, final String tip, final Runnable action) {
+		final JButton b = new JButton();
+		IconFactory.assignIcon(b, glyph, (Color) null, scale);
 		b.setToolTipText(tip);
 		b.setFocusable(false);
 		b.addActionListener(e -> action.run());
@@ -149,11 +179,29 @@ class BvbTracer extends MouseAdapter {
 	private void setMode(final Mode m) {
 		if (m == Mode.NONE) discardPath();
 		mode = m;
-		showStatus(m == Mode.NONE ? " " : (m == Mode.MANUAL ? "Manual tracing" : "Interactive tracing") + ": click to start a path");
+		showStatus(m == Mode.NONE ? "" : "Click to start a path");
 	}
 
 	private void showStatus(final String msg) {
-		if (status != null) SwingUtilities.invokeLater(() -> status.setText(msg));
+		if (status == null) return;
+		SwingUtilities.invokeLater(() -> {
+			status.setString(msg);
+			status.setToolTipText(msg.isEmpty() ? null : msg); // the whole message, if the bar cuts it
+		});
+	}
+
+	/** while SNT's search runs: a moving status bar and the cancel button */
+	private void showBusy(final boolean busy) {
+		if (status == null) return;
+		SwingUtilities.invokeLater(() -> {
+			status.setIndeterminate(busy);
+			cancel.setEnabled(busy);
+		});
+	}
+
+	private void cancelSearch() {
+		final Future<?> s = search;
+		if (s != null) s.cancel(true);
 	}
 
 	// ---- BVB hooks ----
@@ -242,7 +290,7 @@ class BvbTracer extends MouseAdapter {
 
 	private void onClick(final VolumePick vp, final SkeletonPick sp, final boolean fork) {
 		if (vp == null) {
-			showStatus("The click missed the image");
+			showStatus("Missed the image");
 			return;
 		}
 		final Path.PathNode node = new Path.PathNode(vp.world);
@@ -251,7 +299,7 @@ class BvbTracer extends MouseAdapter {
 			previousNode = node;
 			segmentSizes.clear();
 			showProgress();
-			showStatus(fork ? "Branching: click to add segments" : "Path started: click to add segments, double-click to finish");
+			showStatus(fork ? "Branch started: click to extend" : "Click to extend, double-click to end");
 			return;
 		}
 		traceSegment(previousNode, node, forkPoint);
@@ -263,7 +311,7 @@ class BvbTracer extends MouseAdapter {
 	private boolean startFork(final SkeletonPick sp) {
 		final Path parent = (sp == null) ? null : snt.getPathAndFillManager().getPathFromID(sp.branchId);
 		if (parent == null || sp.node < 0 || sp.node >= parent.size()) {
-			showStatus("No path under the cursor to branch from");
+			showStatus("No path here to branch from");
 			return false;
 		}
 		snt.selectPath(parent, false);
@@ -277,10 +325,11 @@ class BvbTracer extends MouseAdapter {
 		computing = true;
 		final boolean manual = mode == Mode.MANUAL;
 		showStatus("Tracing...");
+		if (!manual) showBusy(true);
 		final SearchProgressCallback callback = new SearchProgressCallback() {
 			@Override
 			public void pointsInSearch(final SearchInterface source, final long inOpen, final long inClosed) {
-				showStatus(String.format("Tracing... %,d nodes explored", inClosed));
+				showStatus(String.format("Tracing... %,d nodes", inClosed));
 			}
 
 			@Override
@@ -300,12 +349,13 @@ class BvbTracer extends MouseAdapter {
 			@Override
 			protected void done() {
 				computing = false;
+				showBusy(false);
 				final boolean cancelled = search != null && search.isCancelled();
 				search = null;
 				try {
 					final Path segment = get();
 					if (segment == null) {
-						showStatus(cancelled ? "Search cancelled" : "The segment could not be traced (out of bounds?)");
+						showStatus(cancelled ? "Search cancelled" : "Could not trace (out of bounds?)");
 					} else if (tempPath == null) {
 						tempPath = segment;
 						segmentSizes.push(segment.size());
@@ -314,7 +364,7 @@ class BvbTracer extends MouseAdapter {
 						tempPath.add(segment);
 						segmentSizes.push(tempPath.size() - before);
 					}
-					if (segment != null) showStatus("Click to add segments, double-click to finish");
+					if (segment != null) showStatus("Click to extend, double-click to end");
 					showProgress();
 				} catch (final Exception ex) {
 					showStatus("Tracing failed: " + ex.getMessage());
@@ -341,12 +391,12 @@ class BvbTracer extends MouseAdapter {
 		clear();
 		snt.getPathAndFillManager().addPath(path);
 		snt.updateAllViewers();
-		showStatus("Path finished: click to start a new one");
+		showStatus("Path added to SNT");
 	}
 
 	void undoLastSegment() {
 		if (computing) {
-			showStatus("A segment is still being traced");
+			showStatus("Still tracing, please wait");
 			return;
 		}
 		if (segmentSizes.isEmpty() || tempPath == null) {
@@ -367,8 +417,7 @@ class BvbTracer extends MouseAdapter {
 
 	void discardPath() {
 		final boolean had = isPathInProgress();
-		final Future<?> s = search;
-		if (s != null) s.cancel(true);
+		cancelSearch();
 		clear();
 		if (had) showStatus("Path discarded");
 	}

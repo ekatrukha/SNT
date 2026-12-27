@@ -23,7 +23,6 @@
 package sc.fiji.snt.viewer;
 
 import java.awt.Color;
-import java.awt.FlowLayout;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -37,7 +36,6 @@ import java.util.function.Supplier;
 
 import javax.swing.JButton;
 import javax.swing.JComponent;
-import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
 import bvb.core.BVBHost;
@@ -60,6 +58,7 @@ import sc.fiji.snt.SNT;
 import sc.fiji.snt.SNTPrefs;
 import sc.fiji.snt.SNTUtils;
 import sc.fiji.snt.Tree;
+import sc.fiji.snt.gui.IconFactory;
 import sc.fiji.snt.util.SNTPoint;
 
 /**
@@ -847,18 +846,11 @@ public class Bvb {
 		@Override
 		public void install(final BigVolumeBrowser b) {
 			if (snt == null) return;
-			final JPanel syncRow = new JPanel(new FlowLayout(FlowLayout.LEFT));
-			final JButton sync = new JButton("Sync with SNT");
-			sync.setToolTipText("Reload the paths of SNT's Path Manager and its bookmarks");
-			sync.addActionListener(e -> new Thread(Bvb.this::sync, "SNT BVB sync").start());
-			syncRow.add(sync);
-			final JPanel panel = new JPanel();
-			panel.setLayout(new javax.swing.BoxLayout(panel, javax.swing.BoxLayout.Y_AXIS));
-			final JComponent tracing = tracer().controls();
-			tracing.setAlignmentX(0f);
-			syncRow.setAlignmentX(0f);
-			panel.add(tracing);
-			panel.add(syncRow);
+			// sync: as the sync button of SNT's BVV viewer (icon a bit smaller, it looks large)
+			final JButton sync = BvbTracer.actionButton(IconFactory.GLYPH.SYNC, 1.1f * .9f,
+					"Sync with SNT: reload the paths of the Path Manager and the bookmarks",
+					() -> new Thread(Bvb.this::sync, "SNT BVB sync").start());
+			final JComponent panel = tracer().controls(sync);
 			b.addCard("SNT", panel, true);
 			// clicks on the canvas trace (the canvas is new after a restart)
 			tracer().attach(b);
