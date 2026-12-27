@@ -29,9 +29,12 @@ import java.awt.Point;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.util.ArrayDeque;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Future;
 
 import javax.swing.Box;
@@ -98,7 +101,7 @@ class BvbTracer extends MouseAdapter {
 	private SkeletonShape progress;
 
 	private Point pressPoint;
-	private boolean pressAltDown;
+	private boolean pressAltDown, pressShiftDown;
 	private BigVolumeBrowser attachedTo;
 	private JProgressBar status;
 	private JButton cancel;
@@ -127,7 +130,7 @@ class BvbTracer extends MouseAdapter {
 		final JToolBar modes = AbstractBigViewer.createToolbar();
 		modes.setFloatable(false);
 		final ButtonGroup group = new ButtonGroup();
-		modes.add(modeButton(group, Mode.NONE, IconFactory.GLYPH.HAND, "No tracing: clicks rotate and select"));
+		modes.add(modeButton(group, Mode.NONE, IconFactory.GLYPH.HAND, "<html>No tracing: click a path to select it,<br>Shift+click to add it to the selection or remove it"));
 		modes.add(modeButton(group, Mode.MANUAL, IconFactory.GLYPH.PEN, "<html>Manual tracing: click to add straight segments,<br>"
 				+ "double-click to finish, Alt+click on a path to branch from it"));
 		modes.add(modeButton(group, Mode.INTERACTIVE, IconFactory.GLYPH.ROUTE, "<html>Interactive tracing: click to add segments traced by SNT's search,<br>"
@@ -243,14 +246,19 @@ class BvbTracer extends MouseAdapter {
 	public void mousePressed(final MouseEvent e) {
 		pressPoint = e.getPoint();
 		pressAltDown = e.isAltDown();
+		pressShiftDown = e.isShiftDown();
 	}
 
 	@Override
 	public void mouseReleased(final MouseEvent e) {
 		final Point start = pressPoint;
 		pressPoint = null;
-		if (start == null || mode == Mode.NONE || !SwingUtilities.isLeftMouseButton(e)) return;
+		if (start == null || !SwingUtilities.isLeftMouseButton(e)) return;
 		if (start.distance(e.getPoint()) > CLICK_TOLERANCE_PX) return; // a drag: BVB rotates or pans
+		if (mode == Mode.NONE) {
+			selectAt(e.getPoint(), e.isShiftDown() || pressShiftDown);
+			return;
+		}
 		if (isSntBusy()) return;
 		if (e.getClickCount() >= 2) {
 			if (computing) pendingFinish = true;
@@ -346,6 +354,46 @@ class BvbTracer extends MouseAdapter {
 		parent.insertNode(seg + 1, new PointInImage(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z)));
 		viewer.requestSync(); // BVB shows the parent with its new node
 		return parent.getNode(seg + 1);
+	}
+
+	// ---- selecting paths (no tracing) ----
+
+	/** a click on a path selects it; Shift+click adds it to the selection, or removes it if it is selected */
+	private void selectAt(final Point at, final boolean shift) {
+		final BigVolumeBrowser bvb = attachedTo;
+		if (bvb == null || snt.getUI() == null) return;
+		new SwingWorker<SkeletonPick, Void>() {
+			@Override
+			protected SkeletonPick doInBackground() {
+				return bvb.pickSkeleton(at);
+			}
+
+			@Override
+			protected void done() {
+				try {
+					select(get(), shift);
+				} catch (final Exception ex) {
+					showStatus("Selection failed: " + ex.getMessage());
+				}
+			}
+		}.execute();
+	}
+
+	private void select(final SkeletonPick sp, final boolean shift) {
+		final Path clicked = (sp == null) ? null : snt.getPathAndFillManager().getPathFromID(sp.branchId);
+		if (clicked == null) return; // beside the paths: the selection stays (the click may have ended a rotation)
+		// the Path Manager lists the unfitted original of a fitted path (as SNT#selectPath does)
+		final Path entry = snt.getPathAndFillManager().isDeFactoPath(clicked) ? clicked : clicked.getUnfitted();
+		final Collection<Path> selected = snt.getSelectedPaths();
+		if (shift && selected.contains(entry)) {
+			final Set<Path> remaining = new HashSet<>(selected);
+			remaining.remove(entry);
+			snt.getUI().getPathManager().setSelectedPaths(remaining, this);
+			showStatus(entry.getName() + " deselected");
+			return;
+		}
+		snt.selectPath(clicked, shift);
+		showStatus(entry.getName() + " selected");
 	}
 
 	// ---- tracing ----
