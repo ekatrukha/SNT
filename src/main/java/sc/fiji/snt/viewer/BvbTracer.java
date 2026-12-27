@@ -310,7 +310,7 @@ class BvbTracer extends MouseAdapter {
 		forkPoint = null;
 	}
 
-	/** an Alt+click on a path: the path's node nearest the click becomes the fork point */
+	/** an Alt+click on a path: the clicked point of the path becomes the fork point */
 	private boolean startFork(final SkeletonPick sp) {
 		final Path parent = (sp == null) ? null : snt.getPathAndFillManager().getPathFromID(sp.branchId);
 		if (parent == null || sp.node < 0 || sp.node >= parent.size()) {
@@ -318,8 +318,30 @@ class BvbTracer extends MouseAdapter {
 			return false;
 		}
 		snt.selectPath(parent, false);
-		forkPoint = parent.getNode(sp.node);
+		forkPoint = forkPointOn(parent, sp);
 		return true;
+	}
+
+	/** a click this close to a node (fraction of the segment) branches from the node itself */
+	private static final double AT_NODE = 0.05;
+
+	/**
+	 * The point of {@code parent} under the click: a node if the click is at one, otherwise a node inserted into
+	 * the parent there, so the branch starts where the click is even if the parent's nodes are far apart (as
+	 * SNT's BVV viewer does). BVB's branch = the path, its nodes = the path's nodes, so the pick's segment is
+	 * the path's.
+	 */
+	private PointInImage forkPointOn(final Path parent, final SkeletonPick sp) {
+		final int seg = sp.segment;
+		if (seg < 0 || seg + 1 >= parent.size()) return parent.getNode(sp.node); // a node sphere or the join
+		final double t = sp.fraction;
+		if (t <= AT_NODE) return parent.getNode(seg);
+		if (t >= 1 - AT_NODE) return parent.getNode(seg + 1);
+		final Path.PathNode a = parent.getNode(seg), b = parent.getNode(seg + 1);
+		// insertNode keeps the parent's other branches on their nodes
+		parent.insertNode(seg + 1, new PointInImage(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z)));
+		viewer.requestSync(); // BVB shows the parent with its new node
+		return parent.getNode(seg + 1);
 	}
 
 	// ---- tracing ----
