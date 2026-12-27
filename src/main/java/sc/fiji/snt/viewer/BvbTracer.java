@@ -25,28 +25,39 @@ package sc.fiji.snt.viewer;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.KeyboardFocusManager;
 import java.awt.Point;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Future;
 
+import javax.swing.AbstractAction;
+import javax.swing.Action;
+import javax.swing.ActionMap;
 import javax.swing.Box;
 import javax.swing.ButtonGroup;
+import javax.swing.InputMap;
 import javax.swing.JButton;
 import javax.swing.JComponent;
 import javax.swing.JPanel;
 import javax.swing.JProgressBar;
 import javax.swing.JToggleButton;
 import javax.swing.JToolBar;
+import javax.swing.KeyStroke;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
+import javax.swing.Timer;
+import javax.swing.text.JTextComponent;
 
 import bvb.core.BigVolumeBrowser;
 import bvb.picking.SkeletonPick;
@@ -87,6 +98,15 @@ class BvbTracer extends MouseAdapter {
 	private final SNT snt;
 	private final Bvb viewer;
 	private volatile Mode mode = Mode.NONE;
+	// the tracing mode a Space tap turns back on
+	private Mode lastTracingMode = Mode.MANUAL;
+	private final EnumMap<Mode, JToggleButton> modeButtons = new EnumMap<>(Mode.class);
+	// Space: a tap toggles tracing, a hold pauses it until released
+	private static final int SPACE_HOLD_MS = 200; // as SNT's BVV viewer
+	private static final String KEYS_ID = "snt";
+	private boolean spaceDown;
+	private Mode heldFrom; // the mode a Space hold paused, null when nothing is paused
+	private Timer spaceTimer;
 
 	// the path in progress: tempPath holds the traced segments, previousNode the last click
 	private Path tempPath;
@@ -173,6 +193,7 @@ class BvbTracer extends MouseAdapter {
 		b.setFocusable(false);
 		b.addActionListener(e -> setMode(m));
 		group.add(b);
+		modeButtons.put(m, b);
 		return b;
 	}
 
@@ -188,8 +209,16 @@ class BvbTracer extends MouseAdapter {
 
 	private void setMode(final Mode m) {
 		if (m == Mode.NONE) discardPath();
-		mode = m;
+		switchMode(m);
 		showStatus(m == Mode.NONE ? "" : "Click to start a path");
+	}
+
+	/** changes the mode and selects its button, keeping the path in progress (for Space) */
+	private void switchMode(final Mode m) {
+		mode = m;
+		if (m != Mode.NONE) lastTracingMode = m;
+		final JToggleButton b = modeButtons.get(m);
+		if (b != null && !b.isSelected()) b.setSelected(true);
 	}
 
 	private void showStatus(final String msg) {
@@ -221,14 +250,90 @@ class BvbTracer extends MouseAdapter {
 		if (attachedTo != null) attachedTo.bvvViewer.getDisplay().getComponent().removeMouseListener(this);
 		attachedTo = bvb;
 		bvb.bvvViewer.getDisplay().getComponent().addMouseListener(this);
+		installKeys(bvb);
 	}
 
 	void detach() {
 		discardPath();
+		if (attachedTo != null) {
+			attachedTo.getKeybindings().removeInputMap(KEYS_ID);
+			attachedTo.getKeybindings().removeActionMap(KEYS_ID);
+		}
 		if (attachedTo != null && attachedTo.bvvViewer != null)
 			attachedTo.bvvViewer.getDisplay().getComponent().removeMouseListener(this);
 		attachedTo = null;
 		progress = null;
+	}
+
+	// ---- keys ----
+
+	/**
+	 * The keys of SNT's image canvas and BVV viewer: Z undoes the last segment (BVB's Ctrl+Z rotates the view, and
+	 * plain Z only picks the axis of the arrow keys), and Space toggles tracing with a tap or pauses it while held.
+	 * They go through BVB's key bindings, as BVB's own keys, and do nothing while a text field has the focus.
+	 */
+	private void installKeys(final BigVolumeBrowser bvb) {
+		final InputMap keys = new InputMap();
+		final ActionMap actions = new ActionMap();
+		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, 0), "snt-undo-segment");
+		actions.put("snt-undo-segment", keyAction(() -> {
+			if (isPathInProgress()) undoLastSegment();
+		}));
+		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, 0, false), "snt-space-press");
+		actions.put("snt-space-press", keyAction(this::spacePressed));
+		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, 0, true), "snt-space-release");
+		actions.put("snt-space-release", keyAction(this::spaceReleased));
+		bvb.getKeybindings().addInputMap(KEYS_ID, keys);
+		bvb.getKeybindings().addActionMap(KEYS_ID, actions);
+	}
+
+	private static Action keyAction(final Runnable r) {
+		return new AbstractAction() {
+			@Override
+			public void actionPerformed(final ActionEvent e) {
+				if (e.getSource() instanceof JTextComponent
+						|| KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner() instanceof JTextComponent)
+					return; // typing in a field of BVB's cards
+				r.run();
+			}
+		};
+	}
+
+	private void spacePressed() {
+		if (spaceDown) return; // key repeat
+		spaceDown = true;
+		heldFrom = null;
+		spaceTimer = new Timer(SPACE_HOLD_MS, e -> {
+			spaceTimer = null;
+			if (mode == Mode.NONE) return; // nothing to pause
+			heldFrom = mode;
+			switchMode(Mode.NONE);
+			showStatus("Tracing paused: release Space to resume");
+		});
+		spaceTimer.setRepeats(false);
+		spaceTimer.start();
+	}
+
+	private void spaceReleased() {
+		if (!spaceDown) return;
+		spaceDown = false;
+		if (spaceTimer != null) { // a tap: toggles tracing, keeping the path in progress
+			spaceTimer.stop();
+			spaceTimer = null;
+			switchMode(mode == Mode.NONE ? lastTracingMode : Mode.NONE);
+			showStatus(mode == Mode.NONE ? "Tracing off: Space to turn it on" : resumeMessage());
+			return;
+		}
+		if (heldFrom != null) { // the end of a hold
+			switchMode(heldFrom);
+			heldFrom = null;
+			showStatus(resumeMessage());
+		}
+	}
+
+	private String resumeMessage() {
+		final String m = (mode == Mode.MANUAL) ? "Manual tracing" : "Interactive tracing";
+		return m + (isPathInProgress() ? ": click to extend" : ": click to start a path");
 	}
 
 	/** BVB must not restart while a path is in progress (the transient skeleton would be lost) */
