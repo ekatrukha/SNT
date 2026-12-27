@@ -88,6 +88,8 @@ class BvbTracer extends MouseAdapter {
 	// the path in progress: tempPath holds the traced segments, previousNode the last click
 	private Path tempPath;
 	private Path.PathNode previousNode;
+	// "Continue extending": the finished path the traced segments are appended to when the path is finished
+	private Path extending;
 	private PointInImage forkPoint;
 	private final Deque<Integer> segmentSizes = new ArrayDeque<>();
 	private volatile boolean computing;
@@ -144,6 +146,8 @@ class BvbTracer extends MouseAdapter {
 	private JComponent statusRow() {
 		final JToolBar row = new JToolBar();
 		row.setFloatable(false);
+		row.add(actionButton(IconFactory.GLYPH.TAPE, SMALL_ICON_SCALE,
+				"<html>Continue extending the selected path:<br>clicks trace on from its end, double-click to finish", this::extendSelectedPath));
 		row.add(actionButton(IconFactory.GLYPH.UNDO, SMALL_ICON_SCALE, "Undo the last segment", this::undoLastSegment));
 		row.add(actionButton(IconFactory.GLYPH.CHECK_DOUBLE, SMALL_ICON_SCALE, "Finish the path (or double-click)", this::finishPath));
 		row.add(actionButton(IconFactory.GLYPH.TRASH, SMALL_ICON_SCALE, "Discard the path in progress", this::discardPath));
@@ -410,6 +414,10 @@ class BvbTracer extends MouseAdapter {
 			pendingFinish = true;
 			return;
 		}
+		if (extending != null) {
+			finishExtending();
+			return;
+		}
 		final Path path = (tempPath != null) ? tempPath : onePointPath(previousNode);
 		if (path.size() == 1) path.setSWCType(Path.SWC_SOMA);
 		path.setCanvasOffset(snt.getActiveCanvasPixelOffset());
@@ -417,6 +425,51 @@ class BvbTracer extends MouseAdapter {
 		snt.getPathAndFillManager().addPath(path);
 		snt.updateAllViewers();
 		showStatus("Path added to SNT");
+	}
+
+	// ---- continue extending a finished path ----
+
+	/**
+	 * Continues the path selected in SNT: the next clicks trace on from its last node (as "Continue Extending" in
+	 * SNT's image canvas), and finishing appends what was traced to it. Until then the path is left as it is, so
+	 * undo and discard do not touch it.
+	 */
+	void extendSelectedPath() {
+		if (mode == Mode.NONE) {
+			showStatus("Choose manual or interactive tracing first");
+			return;
+		}
+		if (isPathInProgress() || computing) {
+			showStatus("Finish or discard the current path first");
+			return;
+		}
+		final Path base = snt.getSingleSelectedPath();
+		if (base == null || base.size() == 0) {
+			showStatus("Select one path to extend");
+			return;
+		}
+		extending = base;
+		previousNode = new Path.PathNode(base.lastNode());
+		forkPoint = null;
+		segmentSizes.clear();
+		showProgress();
+		showStatus("Extending " + base.getName() + ": click to add");
+	}
+
+	/** appends the traced segments to the path being extended */
+	private void finishExtending() {
+		final Path base = extending;
+		final Path added = tempPath;
+		clear();
+		if (added == null || added.size() < 2) {
+			showStatus("Nothing added to " + base.getName());
+			return;
+		}
+		base.add(added); // skips the first node, which is the base's last one
+		snt.getPathAndFillManager().resetListeners(base);
+		snt.selectPath(base, false);
+		snt.updateAllViewers();
+		showStatus(base.getName() + " extended");
 	}
 
 	void undoLastSegment() {
@@ -430,6 +483,13 @@ class BvbTracer extends MouseAdapter {
 		}
 		final int n = segmentSizes.pop();
 		for (int i = 0; i < n; i++) tempPath.removeNode(tempPath.size() - 1);
+		if (tempPath.size() == 0 && extending != null) { // back at the end of the path being extended
+			tempPath = null;
+			previousNode = new Path.PathNode(extending.lastNode());
+			showProgress();
+			showStatus("Segment undone");
+			return;
+		}
 		if (tempPath.size() == 0) {
 			discardPath();
 			return;
@@ -448,6 +508,7 @@ class BvbTracer extends MouseAdapter {
 	}
 
 	private void clear() {
+		extending = null;
 		tempPath = null;
 		previousNode = null;
 		forkPoint = null;
@@ -477,7 +538,20 @@ class BvbTracer extends MouseAdapter {
 		final java.util.Map<Integer, int[]> colors = new java.util.HashMap<>();
 		for (final SkeletonData.Branch br : data.branches()) colors.put(br.getId(), new int[] { PROGRESS_ARGB });
 		data = data.withBranchColors(colors);
-		if (progress == null) progress = bvb.addTransientSkeleton(data);
+		if (progress == null) {
+			progress = bvb.addTransientSkeleton(data);
+			// a thin tube of fixed radius: traced segments have no radii, and BVB's automatic radius (half the node
+			// spacing) makes a long manual segment a fat tube
+			progress.setUseRadii(false);
+			progress.setDefaultRadius(progressRadius());
+		}
 		else bvb.replaceSkeleton(progress, data);
+	}
+
+	/** radius of the path in progress: one voxel (the smallest voxel size) */
+	private double progressRadius() {
+		final Calibration cal = snt.getCalibration();
+		final double r = Math.min(cal.pixelWidth, Math.min(cal.pixelHeight, cal.pixelDepth));
+		return (r > 0 && Double.isFinite(r)) ? r : 1;
 	}
 }
