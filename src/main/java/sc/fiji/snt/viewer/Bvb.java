@@ -40,6 +40,7 @@ import javax.swing.SwingUtilities;
 
 import bvb.core.BVBHost;
 import bvb.core.BigVolumeBrowser;
+import bvb.gui.data.BVBSpimDataInfo;
 import bvb.scene.VisSpots;
 import bvb.shapes.BasicShape;
 import bvb.shapes.SkeletonData;
@@ -91,6 +92,19 @@ public class Bvb {
 		if (tracer == null) tracer = new BvbTracer(snt, this);
 		return tracer;
 	}
+	/** run after BVB restarted (its window is then new), e.g. to tether the new window to SNT */
+	private volatile Runnable restartListener;
+
+	/**
+	 * Sets what to do after BVB restarts: a restart (e.g. after a change of BVB's render settings) replaces the
+	 * window.
+	 *
+	 * @param listener run after a restart, or null
+	 */
+	void setRestartListener(final Runnable listener) {
+		restartListener = listener;
+	}
+
 	/** Trees added with {@link #addTree(Tree)} (not from the Path Manager), by label. */
 	private final Map<String, Tree> standaloneTrees = new LinkedHashMap<>();
 	/** Spot layers (SNT's bookmarks, script annotations) by name: one {@link Spots} per frame. */
@@ -212,43 +226,100 @@ public class Bvb {
 			SNTUtils.log("BVB: no streamed data to show (no BVV/BDV viewer open)");
 			return false;
 		}
+		// BVB is SNT's stream viewer itself (BvbStreamViewer): its data is already here
+		if (viewer instanceof BvbStreamViewer sv && sv.getBvb() == this) return !imageSources.isEmpty();
 		final List<SourceAndConverter<?>> sacs = new ArrayList<>(state.getSources());
 		if (sacs.isEmpty()) return false;
-		final BigVolumeBrowser b = show();
 		final String path = viewer.getPrimarySourcePath();
 		final String name = (path == null || path.isBlank()) ? "SNT Stream data" : SNTUtils.getLastElement(path);
-		// BVB adds a list of sources of one pixel type at a time
-		final Map<Class<?>, List<SourceAndConverter<?>>> byType = new LinkedHashMap<>();
-		for (final SourceAndConverter<?> sac : sacs)
-			byType.computeIfAbsent(sac.getSpimSource().getType().getClass(), k -> new ArrayList<>()).add(sac);
-		boolean any = false;
-		for (final List<SourceAndConverter<?>> group : byType.values()) {
-			final List<bdv.viewer.Source<?>> srcs = new ArrayList<>();
+		final boolean any = !showSources(sacs, name).isEmpty();
+		if (any) linkStreamViewer(viewer);
+		return any;
+	}
+
+	/**
+	 * Shows sources in BVB, sharing their data with whoever made them (nothing is loaded twice). Their colors and
+	 * display ranges are kept when their converters have them.
+	 *
+	 * @param sacs the sources, with their converters
+	 * @param name the name of their group in BVB's data panel
+	 * @return the BVB sources added (one per source shown)
+	 */
+	public List<BvvStackSource<?>> showSources(final List<? extends SourceAndConverter<?>> sacs, final String name) {
+		final List<bdv.viewer.Source<?>> srcs = new ArrayList<>(sacs.size());
+		final List<Object> converters = new ArrayList<>(sacs.size());
+		for (final SourceAndConverter<?> sac : sacs) {
+			srcs.add(sac.getSpimSource());
+			converters.add(sac.getConverter());
+		}
+		return addSources(srcs, converters, name);
+	}
+
+	/**
+	 * Shows sources in BVB, sharing their data (nothing is copied), e.g. the channels of an image wrapped as
+	 * sources with its calibration.
+	 *
+	 * @param srcs the sources
+	 * @param name the name of their group in BVB's data panel
+	 * @return the BVB sources added (one per source shown)
+	 */
+	public List<BvvStackSource<?>> showSourceList(final List<? extends bdv.viewer.Source<?>> srcs, final String name) {
+		return addSources(new ArrayList<>(srcs), java.util.Collections.nCopies(srcs.size(), null), name);
+	}
+
+	/**
+	 * Shows a dataset (BDV XML/HDF5, IMS, ...) in BVB with its own loader, so its data is cached once.
+	 *
+	 * @param spimData the dataset
+	 * @param name     the name of its group in BVB's data panel
+	 * @return the BVB sources added (one per setup)
+	 */
+	public List<BvvStackSource<?>> showSpimData(final AbstractSpimData<?> spimData, final String name) {
+		final BigVolumeBrowser b = show();
+		final ValuePair<AbstractSpimData<?>, List<BvvStackSource<?>>> added = onEDT(
+				() -> b.addSpimData(spimData, new BVBSpimDataInfo(name, b.dataTreeModel.getIconZarr())));
+		if (added == null) return List.of();
+		imageSources.addAll(added.getB());
+		return added.getB();
+	}
+
+	/** Adds sources, one group per pixel type (BVB adds a list of sources of one type at a time). */
+	private List<BvvStackSource<?>> addSources(final List<bdv.viewer.Source<?>> srcs, final List<Object> converters,
+			final String name) {
+		final BigVolumeBrowser b = show();
+		final Map<Class<?>, List<Integer>> byType = new LinkedHashMap<>();
+		for (int i = 0; i < srcs.size(); i++)
+			byType.computeIfAbsent(srcs.get(i).getType().getClass(), k -> new ArrayList<>()).add(i);
+		final List<BvvStackSource<?>> shown = new ArrayList<>();
+		for (final List<Integer> group : byType.values()) {
+			final List<bdv.viewer.Source<?>> part = new ArrayList<>();
 			final List<String> names = new ArrayList<>();
-			for (final SourceAndConverter<?> sac : group) {
-				srcs.add(sac.getSpimSource());
-				names.add(sac.getSpimSource().getName());
+			for (final int i : group) {
+				part.add(srcs.get(i));
+				names.add(srcs.get(i).getName());
 			}
 			final ValuePair<AbstractSpimData<?>, List<BvvStackSource<?>>> added;
 			try {
-				added = onEDT(() -> b.addSourcesList(srcs, name, names, b.dataTreeModel.getIconZarr()));
+				added = onEDT(() -> b.addSourcesList(part, name, names, b.dataTreeModel.getIconZarr()));
 			} catch (final RuntimeException ex) {
 				SNTUtils.log("BVB: could not show " + names + ": " + ex.getMessage());
 				continue;
 			}
 			if (added == null) continue;
-			any = true;
 			imageSources.addAll(added.getB());
-			for (int i = 0; i < group.size() && i < added.getB().size(); i++) {
-				if (!(group.get(i).getConverter() instanceof net.imglib2.display.ColorConverter cc)) continue;
-				final BvvStackSource<?> bs = added.getB().get(i);
-				bs.setDisplayRangeBounds(Math.min(0, cc.getMin()), Math.max(cc.getMax(), bs.getConverterSetups().get(0).getDisplayRangeMax()));
-				bs.setDisplayRange(cc.getMin(), cc.getMax());
-				if (cc.supportsColor()) bs.setColor(cc.getColor());
-			}
+			shown.addAll(added.getB());
+			for (int k = 0; k < group.size() && k < added.getB().size(); k++)
+				applyConverter(converters.get(group.get(k)), added.getB().get(k));
 		}
-		if (any) linkStreamViewer(viewer);
-		return any;
+		return shown;
+	}
+
+	/** Gives a BVB source the color and display range of a converter, if it has them. */
+	private static void applyConverter(final Object converter, final BvvStackSource<?> bs) {
+		if (!(converter instanceof net.imglib2.display.ColorConverter cc)) return;
+		bs.setDisplayRangeBounds(Math.min(0, cc.getMin()), Math.max(cc.getMax(), bs.getConverterSetups().get(0).getDisplayRangeMax()));
+		bs.setDisplayRange(cc.getMin(), cc.getMax());
+		if (cc.supportsColor()) bs.setColor(cc.getColor());
 	}
 
 	/**
@@ -769,7 +840,10 @@ public class Bvb {
 				final long colorHash = colorHash(data);
 				final Rendered old = rendered.get(e.getKey());
 				if (old == null) {
-					final SkeletonShape shape = b.addSkeleton(e.getKey(), data, rendered.isEmpty());
+					// zoom onto the paths only when there is nothing else to see: with a volume shown, the view stays
+					// where the user is tracing (a zoom when the first path is finished would move it under the mouse)
+					final boolean focus = rendered.isEmpty() && imageSources.isEmpty();
+					final SkeletonShape shape = b.addSkeleton(e.getKey(), data, focus);
 					if (part.timePoint >= 0) shape.setTimePoint(part.timePoint);
 					// traced paths have no radii: BVB's automatic radius (half the node spacing) would hide them
 					// inside the structure they follow
@@ -954,7 +1028,9 @@ public class Bvb {
 
 		@Override
 		public void bvbRestarted() {
-			// skeletons are kept by BVB across restarts, nothing to do
+			// skeletons are kept by BVB across restarts; the window is new
+			final Runnable r = restartListener;
+			if (r != null) r.run();
 		}
 
 		@Override

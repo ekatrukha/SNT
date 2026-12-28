@@ -51,10 +51,12 @@ import sc.fiji.snt.util.BigDataUtils;
 import sc.fiji.snt.seed.SeedOverlay;
 import sc.fiji.snt.util.BoundingBox;
 import sc.fiji.snt.util.GLUtils;
+import sc.fiji.snt.util.Integration;
 import sc.fiji.snt.util.ImgUtils;
 import sc.fiji.snt.util.TreeUtils;
 import sc.fiji.snt.viewer.AbstractBigViewer;
 import sc.fiji.snt.viewer.Bdv;
+import sc.fiji.snt.viewer.BvbStreamViewer;
 import sc.fiji.snt.viewer.Bvv;
 import sc.fiji.snt.viewer.BvvUtils;
 
@@ -146,6 +148,7 @@ public class BigDataLoaderCmd extends ContextCommand {
 
     private static final String VIEWER_BDV = "Big Data Viewer (BDV): Interactive reslicing";
     private static final String VIEWER_BVV = "Big Volume Viewer (BVV): 3D rendering";
+    private static final String VIEWER_BVB = "BigVolumeBrowser (BVB): 3D rendering";
 
     /** Whether this instance was started programmatically (see {@link #open}): last-used values are left alone */
     private boolean fromLink;
@@ -160,12 +163,28 @@ public class BigDataLoaderCmd extends ContextCommand {
      * @param withTracer whether SNT Stream (tracing) should be enabled. Requires SNT not to be running
      */
     public static void open(final String image, final String tracings, final boolean bvv, final boolean withTracer) {
+        open(image, tracings, bvv ? VIEWER_BVV : VIEWER_BDV, withTracer);
+    }
+
+    /**
+     * Same as {@link #open(String, String, boolean, boolean)}, with BigVolumeBrowser (BVB) as the viewer. Requires
+     * the BVB integration (see {@link Integration#BVB}).
+     *
+     * @param image      the path or URL of the main volume
+     * @param tracings   the path or URL of reconstruction(s) to load (null for none)
+     * @param withTracer whether SNT Stream (tracing) should be enabled. Requires SNT not to be running
+     */
+    public static void openInBvb(final String image, final String tracings, final boolean withTracer) {
+        open(image, tracings, VIEWER_BVB, withTracer);
+    }
+
+    private static void open(final String image, final String tracings, final String viewer, final boolean withTracer) {
         final BigDataLoaderCmd cmd = new BigDataLoaderCmd();
         SNTUtils.getContext().inject(cmd);
         cmd.fromLink = true;
         cmd.img1File = new File(image);
         cmd.recFiles = (tracings == null || tracings.isBlank()) ? null : new File(tracings);
-        cmd.viewerType = bvv ? VIEWER_BVV : VIEWER_BDV;
+        cmd.viewerType = viewer;
         cmd.tracingEnabled = withTracer;
         cmd.run();
     }
@@ -180,7 +199,8 @@ public class BigDataLoaderCmd extends ContextCommand {
     private static final String SEED_KEY = "seedFile";
 
     @Parameter(label = "Viewer type", description = "The type of viewer.",
-            choices = {"Big Data Viewer (BDV): Interactive reslicing", "Big Volume Viewer (BVV): 3D rendering"})
+            choices = {"Big Data Viewer (BDV): Interactive reslicing", "Big Volume Viewer (BVV): 3D rendering",
+                    "BigVolumeBrowser (BVB): 3D rendering"})
     String viewerType;
 
     @Parameter(label = "Enable tracing (SNT Stream)",
@@ -272,7 +292,10 @@ public class BigDataLoaderCmd extends ContextCommand {
         if (!checkReachable(filePaths)) return; // single friendly dialog if any remote field is unreachable
         if (!checkContainerMetadata(filePaths)) return; // before the splash screen is shown
         final boolean threeD = viewerType != null && viewerType.toLowerCase().contains("bvv");
+        final boolean inBvb = VIEWER_BVB.equals(viewerType);
         final boolean tracer = tracingEnabled;
+        if (inBvb && !EnableIntegrationCmd.requireOrPrompt(Integration.BVB,
+                SNTUtils.getContext().getService(org.scijava.command.CommandService.class))) return;
 
         if (tracer && SNTUtils.getInstance() != null && SNTUtils.getInstance().getUI() != null) {
             error("SNT seems to be already running. Please close the current instance and re-run.");
@@ -284,7 +307,9 @@ public class BigDataLoaderCmd extends ContextCommand {
         try {
             SNTUtils.setIsLoading(true, true);
             splashShowing = true;
-            if (tracer && threeD)
+            if (inBvb)
+                viewer = tracer ? runBvbWithTracing(filePaths) : runBvb(filePaths);
+            else if (tracer && threeD)
                 viewer = runBvvWithTracing(filePaths);
             else if (tracer)
                 viewer = runBdvWithTracing(filePaths);
@@ -433,6 +458,8 @@ public class BigDataLoaderCmd extends ContextCommand {
                         if (confirmPyramidOrAbort(n5Sources, n5ZarrDir)) showN5InBvv(bvv, n5Sources, n5ZarrDir);
                     } else if (viewer instanceof Bdv bdv) {
                         bdv.show(n5Sources, n5ZarrDir);
+                    } else if (viewer instanceof BvbStreamViewer bvb) {
+                        if (confirmPyramidOrAbort(n5Sources, n5ZarrDir)) showN5InBvb(bvb, n5Sources, n5ZarrDir);
                     }
                 } catch (final Exception e) {
                     GuiUtils.errorPrompt("Could not open '" + n5ZarrDir + "': " + e.getMessage());
@@ -501,6 +528,56 @@ public class BigDataLoaderCmd extends ContextCommand {
         loadMarkers(bvv);
         loadSeeds(bvv);
         return bvv;
+    }
+
+    /**
+     * Same as {@link #runBvvWithTracing(String[])}, with BigVolumeBrowser (BVB) as the viewer: BVB shows the data
+     * and the paths, and traces with clicks (see {@link BvbStreamViewer}). Sources are resolved as for BVV, as BVB
+     * renders with the same GPU limits.
+     */
+    private AbstractBigViewer runBvbWithTracing(final String[] filePaths) {
+        final int maxTexSize = GLUtils.getInfo().maxTexture3DSize();
+        final TracingSetup setup = startTracingSNT(img1File);
+        final ResolvedSources resolved = resolveBvvSources(filePaths, maxTexSize, setup.primarySource(), true);
+        if (resolved == null) return null; // user chose Abort (oversized image or non-pyramidal dataset)
+        final BvbStreamViewer bvb = new BvbStreamViewer(setup.snt());
+        addSourcesToBvb(bvb, resolved);
+        loadReconstructions(bvb);
+        loadMarkers(bvb);
+        loadSeeds(bvb);
+        return bvb;
+    }
+
+    /** Same as {@link #runBvv(String[])}, with BigVolumeBrowser (BVB) as the viewer (no tracing). */
+    private AbstractBigViewer runBvb(final String[] filePaths) {
+        final int maxTexSize = GLUtils.getInfo().maxTexture3DSize();
+        final ResolvedSources resolved = resolveBvvSources(filePaths, maxTexSize, null, false);
+        if (resolved == null) return null; // user chose Abort (oversized image or non-pyramidal dataset)
+        final BvbStreamViewer bvb = new BvbStreamViewer();
+        addSourcesToBvb(bvb, resolved);
+        loadReconstructions(bvb);
+        loadMarkers(bvb);
+        return bvb;
+    }
+
+    /** Adds each resolved source to BVB, and opens the interactive dialog for deferred N5/Zarr paths. */
+    private void addSourcesToBvb(final BvbStreamViewer bvb, final ResolvedSources resolved) {
+        for (int i = 0; i < resolved.sources().size(); i++) {
+            final Object source = resolved.sources().get(i);
+            final String path = resolved.paths().get(i);
+            if (source instanceof AbstractSpimData<?> spim) bvb.show(spim, path);
+            else if (source instanceof BigDataUtils.N5Sources n5) showN5InBvb(bvb, n5, path);
+            else if (source instanceof ImgPlus<?> img) bvb.show(img);
+        }
+        for (final String path : resolved.deferredPaths())
+            datasetDialog(path, bvb);
+    }
+
+    /** As {@link #showN5InBvv}: N5/Zarr sources made streamable, with a synthetic pyramid if they have none. */
+    private void showN5InBvb(final BvbStreamViewer bvb, final BigDataUtils.N5Sources n5, final String path) {
+        final BigDataUtils.N5Sources cellBacked = cellBacked(n5);
+        BvvUtils.reportChunking(n5.name(), n5.chunkShape());
+        if (awaitBvvSourcesReady(cellBacked)) bvb.show(withSyntheticPyramid(cellBacked), path);
     }
 
     /** Holds the outcome of {@link #resolveBvvSources(String[], int, Object, boolean)}. */

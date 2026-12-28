@@ -61,6 +61,7 @@ import sc.fiji.snt.viewer.AbstractBigViewer;
 import sc.fiji.snt.viewer.RegionSelector;
 import sc.fiji.snt.viewer.Bdv;
 import sc.fiji.snt.viewer.Bvb;
+import sc.fiji.snt.viewer.BvbStreamViewer;
 import sc.fiji.snt.viewer.Bvv;
 import sc.fiji.snt.viewer.Viewer3D;
 
@@ -187,9 +188,12 @@ public class SNTUI extends JDialog {
     protected Bvv bvvSNT;
     private AbstractBigViewer lastActiveViewer;
     protected Bdv bdvSNT;
+    /** BVB as the stream viewer (Big Data loader, viewer type BVB); its {@link Bvb} is also {@link #bvbSNT} */
+    protected BvbStreamViewer bvbStreamSNT;
     /** Bridges SeedOverlay into bvvSNT/bdvSNT's AnnotationOverlay; see setBvvOnEDT/setBdvOnEDT */
     private SeedOverlayBigViewerHandler bvvSeedHandler;
     private SeedOverlayBigViewerHandler bdvSeedHandler;
+    private SeedOverlayBigViewerHandler bvbSeedHandler;
 
     /**
      * Returns the {@link AbstractBigViewer} (BVV or BDV) currently tethered to this UI, in
@@ -198,8 +202,9 @@ public class SNTUI extends JDialog {
     public AbstractBigViewer getActiveBigViewer() {
         // With both viewers open, the most recently activated one (see setBvvOnEDT/setBdvOnEDT)
         final AbstractBigViewer last = lastActiveViewer;
-        if (last != null && !last.isDisposed() && (last == bvvSNT || last == bdvSNT)) return last;
-        return (bvvSNT != null) ? bvvSNT : bdvSNT;
+        if (last != null && !last.isDisposed() && (last == bvvSNT || last == bdvSNT || last == bvbStreamSNT)) return last;
+        if (bvvSNT != null) return bvvSNT;
+        return (bdvSNT != null) ? bdvSNT : bvbStreamSNT;
     }
 
     /** @return all tethered Bvv/Bdv viewers (zero, one or two), for operations that must reach every open viewer */
@@ -207,6 +212,7 @@ public class SNTUI extends JDialog {
         final java.util.List<AbstractBigViewer> viewers = new java.util.ArrayList<>(2);
         if (bvvSNT != null && !bvvSNT.isDisposed()) viewers.add(bvvSNT);
         if (bdvSNT != null && !bdvSNT.isDisposed()) viewers.add(bdvSNT);
+        if (bvbStreamSNT != null && !bvbStreamSNT.isDisposed()) viewers.add(bvbStreamSNT);
         return viewers;
     }
 
@@ -230,6 +236,7 @@ public class SNTUI extends JDialog {
     void setBigViewersLockedByPause(final boolean locked) {
         if (bvvSNT != null) bvvSNT.setTracingLockedByPause(locked);
         if (bdvSNT != null) bdvSNT.setTracingLockedByPause(locked);
+        if (bvbStreamSNT != null) bvbStreamSNT.setTracingLockedByPause(locked);
     }
 
     /** Displays a banner over every open Bvv/Bdv canvas (e.g., to confirm a global state change) */
@@ -1259,12 +1266,15 @@ public class SNTUI extends JDialog {
         recViewerFrame = null;
         if (bvvSNT != null) bvvSNT.dispose();
         if (bdvSNT != null) bdvSNT.dispose();
-        if (bvbSNT != null) bvbSNT.dispose();
+        if (bvbStreamSNT != null) bvbStreamSNT.dispose(); // disposes bvbSNT too
+        else if (bvbSNT != null) bvbSNT.dispose();
+        bvbStreamSNT = null;
         bvbSNT = null;
         if (sciViewSNT != null && sciViewSNT.getSciView() != null && sciViewSNT.getSciView().mainWindow != null)
             sciViewSNT.getSciView().mainWindow.close();
         if (bvvSeedHandler != null) { bvvSeedHandler.dispose(); bvvSeedHandler = null; }
         if (bdvSeedHandler != null) { bdvSeedHandler.dispose(); bdvSeedHandler = null; }
+        if (bvbSeedHandler != null) { bvbSeedHandler.dispose(); bvbSeedHandler = null; }
         bvvSNT = null;
         bdvSNT = null;
         sciViewSNT = null;
@@ -1763,6 +1773,70 @@ public class SNTUI extends JDialog {
                     if (layout != null) arrangeStreamViewer(layout);
                 });
             }
+        }
+    }
+
+    /**
+     * Registers (or clears, if {@code viewer} is null) BVB as the stream viewer tethered to this UI. Its {@link Bvb}
+     * becomes the one of the 3D tab ({@code Open BVB}, {@code Sync}). Called again after BVB restarts, as its
+     * window is then new.
+     *
+     * @param viewer the {@link BvbStreamViewer} to tether, or null to detach
+     */
+    public void setBvbStream(final BvbStreamViewer viewer) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            setBvbStreamOnEDT(viewer);
+        } else {
+            try {
+                SwingUtilities.invokeAndWait(() -> setBvbStreamOnEDT(viewer));
+            } catch (final Throwable e) {
+                throw new RuntimeException("Failed to set BVB", e);
+            }
+        }
+    }
+
+    private void setBvbStreamOnEDT(final BvbStreamViewer viewer) {
+        final boolean sameViewer = viewer != null && viewer == bvbStreamSNT;
+        bvbStreamSNT = viewer;
+        if (viewer != null) {
+            lastActiveViewer = viewer;
+            bvbSNT = viewer.getBvb();
+        }
+        // Re-tether the seed overlay bridge to whichever viewer (if any) is now active
+        if (bvbSeedHandler != null) { bvbSeedHandler.dispose(); bvbSeedHandler = null; }
+        if (viewer != null) bvbSeedHandler = SeedOverlayBigViewerHandler.install(viewer, plugin.getSeedOverlay());
+        syncBookmarksTabContent();
+        final JFrame frame = (viewer == null) ? null : viewer.getViewerFrame();
+        if (frame == null) return;
+        if (plugin.isStreamMode()) frame.setTitle("SNT Stream (BVB)");
+        viewer.handOverWindowClosing(); // closing asks SNT first, see windowClosing below
+        frame.addWindowListener(new WindowAdapter() {
+
+            @Override
+            public void windowActivated(final WindowEvent e) {
+                if (bvbStreamSNT == viewer) setLastActiveViewer(viewer);
+            }
+
+            @Override
+            public void windowClosing(final WindowEvent e) {
+                if (plugin.isStreamMode()) {
+                    exitRequested();
+                    return;
+                }
+                viewer.dispose(); // see the twin comment in setBvvOnEDT's windowClosing
+                if (bvbStreamSNT == viewer) {
+                    bvbStreamSNT = null;
+                    bvbSNT = null;
+                    if (bvbSeedHandler != null) { bvbSeedHandler.dispose(); bvbSeedHandler = null; }
+                    syncBookmarksTabContent();
+                }
+            }
+        });
+        if (plugin.isStreamMode() && !sameViewer) { // arrange once, not after each BVB restart
+            SwingUtilities.invokeLater(() -> {
+                final DialogLayout layout = arrangeCoreDialogs(false);
+                if (layout != null) arrangeStreamViewer(layout);
+            });
         }
     }
 
@@ -6586,6 +6660,7 @@ public class SNTUI extends JDialog {
     public void closeBigViewers() {
         closeBigViewer(bvvSNT);
         closeBigViewer(bdvSNT);
+        closeBigViewer(bvbStreamSNT);
     }
 
     /**
