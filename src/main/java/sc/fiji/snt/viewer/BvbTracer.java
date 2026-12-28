@@ -93,6 +93,8 @@ class BvbTracer extends MouseAdapter {
 
 	/** a click that moved less than this (pixels) between press and release, not a drag (rotation) */
 	private static final int CLICK_TOLERANCE_PX = 4;
+	/** longest wait for a requested sync before picking a path (one finished a moment ago may not be in BVB yet) */
+	private static final long SYNC_WAIT_MS = 3000;
 
 	/** colour of the path in progress */
 	private static final int PROGRESS_ARGB = new Color(0, 255, 255).getRGB();
@@ -464,13 +466,20 @@ class BvbTracer extends MouseAdapter {
 	 * traces a segment to it.
 	 */
 	void traceAt(final Point at, final boolean fork) {
+		final boolean forkStart = fork && previousNode == null;
+		// a click that continues a path lands on the structure nearest to its last node in depth, not on a brighter one
+		// in front of or behind it
+		final double[] near = (previousNode == null) ? null : new double[] { previousNode.x, previousNode.y, previousNode.z };
 		// picking reads pixels: off the Swing thread
 		new SwingWorker<Object[], Void>() {
 			@Override
 			protected Object[] doInBackground() {
-				final VolumePick vp = attachedTo.pickVolume(at, tracingSource());
-				final SkeletonPick sp = (fork && previousNode == null) ? attachedTo.pickSkeleton(at) : null;
-				return new Object[] { vp, sp };
+				if (forkStart) {
+					// a path finished a moment ago reaches BVB with the next sync
+					viewer.awaitPathSync(SYNC_WAIT_MS);
+					return new Object[] { null, attachedTo.pickSkeleton(at) };
+				}
+				return new Object[] { attachedTo.pickVolume(at, tracingSource(), near), null };
 			}
 
 			@Override
@@ -500,17 +509,26 @@ class BvbTracer extends MouseAdapter {
 	}
 
 	private void onClick(final VolumePick vp, final SkeletonPick sp, final boolean fork) {
+		if (previousNode == null && fork) {
+			// the branch starts on its parent, at the fork point (not at the volume behind it, which in dense
+			// data can be another structure far away in depth)
+			if (!startFork(sp)) return;
+			previousNode = new Path.PathNode(forkPoint.x, forkPoint.y, forkPoint.z);
+			segmentSizes.clear();
+			showProgress();
+			showStatus("Branch started: click to extend");
+			return;
+		}
 		if (vp == null) {
 			showStatus("Missed the image");
 			return;
 		}
 		final Path.PathNode node = new Path.PathNode(vp.world);
 		if (previousNode == null) {
-			if (fork && !startFork(sp)) return;
 			previousNode = node;
 			segmentSizes.clear();
 			showProgress();
-			showStatus(fork ? "Branch started: click to extend" : "Click to extend, double-click to end");
+			showStatus("Click to extend, double-click to end");
 			return;
 		}
 		traceSegment(previousNode, node, forkPoint);
@@ -561,6 +579,7 @@ class BvbTracer extends MouseAdapter {
 		new SwingWorker<SkeletonPick, Void>() {
 			@Override
 			protected SkeletonPick doInBackground() {
+				viewer.awaitPathSync(SYNC_WAIT_MS);
 				return bvb.pickSkeleton(at);
 			}
 
@@ -608,6 +627,7 @@ class BvbTracer extends MouseAdapter {
 		new SwingWorker<SkeletonPick, Void>() {
 			@Override
 			protected SkeletonPick doInBackground() {
+				viewer.awaitPathSync(SYNC_WAIT_MS);
 				return bvb.pickNearestSkeleton(at);
 			}
 

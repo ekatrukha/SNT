@@ -260,10 +260,43 @@ public class Bvb {
 	public boolean showImage(final ImagePlus imp) {
 		final BigVolumeBrowser b = show();
 		final ValuePair<AbstractSpimData<?>, List<BvvStackSource<?>>> added = onEDT(() -> b.addImagePlus(imp));
-		if (added != null) imageSources.addAll(added.getB());
+		if (added != null) {
+			imageSources.addAll(added.getB());
+			fitFullRangeToData(imp, added.getB());
+		}
 		// start at the frame shown in SNT's image window (then linked both ways, see listenToFrames)
 		if (added != null && imp == linkedImage()) setBVBTimepoint(imp.getT() - 1);
 		return added != null;
+	}
+
+	/**
+	 * A 16-bit image whose display range is the whole 0-65535 range (as some TIFF files store it) would look black:
+	 * its channels then show their data's min-max instead, as SNT's BVV viewer does with its image statistics.
+	 */
+	private static void fitFullRangeToData(final ImagePlus imp, final List<BvvStackSource<?>> sources) {
+		if (imp.getBitDepth() != 16) return;
+		final ij.process.LUT[] luts = imp.getLuts();
+		for (int c = 0; c < sources.size() && c < imp.getNChannels(); c++) {
+			final double min = (luts.length > c) ? luts[c].min : imp.getDisplayRangeMin();
+			final double max = (luts.length > c) ? luts[c].max : imp.getDisplayRangeMax();
+			if (min > 0 || max < 65535) continue; // a range was chosen: keep it
+			final int[] range = dataRange(imp, c + 1);
+			if (range[1] > range[0]) sources.get(c).setDisplayRange(range[0], range[1]);
+		}
+	}
+
+	/** min and max of a channel of a 16-bit image, at the frame shown in its window */
+	private static int[] dataRange(final ImagePlus imp, final int channel) {
+		int min = 65535, max = 0;
+		for (int z = 1; z <= imp.getNSlices(); z++) {
+			final short[] px = (short[]) imp.getStack().getPixels(imp.getStackIndex(channel, z, imp.getT()));
+			for (final short v : px) {
+				final int u = v & 0xffff;
+				if (u < min) min = u;
+				if (u > max) max = u;
+			}
+		}
+		return new int[] { min, max };
 	}
 
 	/**
@@ -329,16 +362,42 @@ public class Bvb {
 	 */
 	public void requestSync() {
 		if (snt == null || !isOpen() || !pathSyncPending.compareAndSet(false, true)) return;
+		pathSyncsInFlight.incrementAndGet();
 		new Thread(() -> {
 			try {
 				Thread.sleep(50);
+				pathSyncPending.set(false);
+				if (isOpen()) syncPathManagerList();
 			} catch (final InterruptedException e) {
 				Thread.currentThread().interrupt();
+				pathSyncPending.set(false);
+			} finally {
+				pathSyncsInFlight.decrementAndGet();
 			}
-			pathSyncPending.set(false);
-			if (isOpen()) syncPathManagerList();
 		}, "SNT BVB sync").start();
 	}
+
+	/**
+	 * Waits until the path syncs requested so far are done, so that BVB shows (and picks) what SNT has, e.g. a path
+	 * clicked right after it was finished. Not on the Swing thread.
+	 *
+	 * @param timeoutMs the longest wait
+	 * @return true if no sync is left
+	 */
+	boolean awaitPathSync(final long timeoutMs) {
+		final long end = System.currentTimeMillis() + timeoutMs;
+		while (pathSyncsInFlight.get() > 0 && System.currentTimeMillis() < end) {
+			try {
+				Thread.sleep(10);
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return false;
+			}
+		}
+		return pathSyncsInFlight.get() == 0;
+	}
+
+	private final java.util.concurrent.atomic.AtomicInteger pathSyncsInFlight = new java.util.concurrent.atomic.AtomicInteger();
 
 	/**
 	 * Adds a tree (or replaces the one with the same label). Any thread.
@@ -525,6 +584,29 @@ public class Bvb {
 	}
 
 	/**
+	 * @return the tube radius of paths without radii (e.g. traced ones), in world units: by default three times the
+	 *         smallest voxel size of SNT's image (NaN without an image: BVB's automatic radius)
+	 */
+	public double getDefaultPathRadius() {
+		if (defaultPathRadius > 0) return defaultPathRadius;
+		if (snt == null) return Double.NaN;
+		final double min = Math.min(snt.getPixelWidth(), Math.min(snt.getPixelHeight(), snt.getPixelDepth()));
+		return (min > 0 && Double.isFinite(min)) ? 3 * min : Double.NaN;
+	}
+
+	/**
+	 * Sets the tube radius of paths without radii. Applies to trees shown afterwards; BVB's Skeleton tab changes it
+	 * for a tree already shown.
+	 *
+	 * @param radius in world units; 0 or less restores the default
+	 */
+	public void setDefaultPathRadius(final double radius) {
+		defaultPathRadius = radius;
+	}
+
+	private double defaultPathRadius;
+
+	/**
 	 * Sets the sphere radius used for bookmarks and annotations without a size. Applies to layers set afterwards.
 	 *
 	 * @param radius in world units; 0 or less restores the default
@@ -689,6 +771,10 @@ public class Bvb {
 				if (old == null) {
 					final SkeletonShape shape = b.addSkeleton(e.getKey(), data, rendered.isEmpty());
 					if (part.timePoint >= 0) shape.setTimePoint(part.timePoint);
+					// traced paths have no radii: BVB's automatic radius (half the node spacing) would hide them
+					// inside the structure they follow
+					final double r = getDefaultPathRadius();
+					if (r > 0 && part.paths.stream().anyMatch(p -> !p.hasRadii())) shape.setDefaultRadius(r);
 					rendered.put(e.getKey(), new Rendered(shape, geometryHash, colorHash));
 				} else if (old.geometryHash != geometryHash) {
 					b.replaceSkeleton(old.shape, data);
