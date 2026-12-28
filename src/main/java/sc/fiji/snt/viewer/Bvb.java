@@ -63,9 +63,15 @@ import sc.fiji.snt.gui.IconFactory;
 import sc.fiji.snt.util.SNTPoint;
 
 /**
- * Shows SNT's image and reconstructions in BigVolumeBrowser (BVB) and keeps them up to date with the Path Manager
- * (display and sync only: tracing still happens in SNT's other viewers). Each {@link Tree} becomes one BVB skeleton
- * (one per frame for time-lapse data), drawn as tubes or centre lines with BVB's own render settings.
+ * Shows SNT's image and reconstructions in BigVolumeBrowser (BVB) and keeps them up to date with the Path Manager.
+ * Each {@link Tree} becomes one BVB skeleton (one per frame for time-lapse data), drawn as tubes or centre lines with
+ * BVB's own render settings; bookmarks and annotations become spot layers.
+ * <p>
+ * Paths can also be traced, branched, extended and selected by clicking in BVB ({@link BvbTracer}, from the "SNT"
+ * card, with SNT's keys and a right-click menu, {@link BvbMenu}). Opened from the 3D tab, this class shows SNT's
+ * image or the sources of its stream viewer; as SNT's stream viewer itself, it is wrapped by
+ * {@link BvbStreamViewer}.
+ * </p>
  * <p>
  * BVB is an optional dependency: check {@link sc.fiji.snt.util.Integration#BVB} before using this class.
  * </p>
