@@ -23,8 +23,10 @@
 
 package sc.fiji.snt.viewer;
 
+import java.awt.AWTEvent;
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.EventQueue;
 import java.awt.KeyboardFocusManager;
 import java.awt.Point;
 import java.awt.Toolkit;
@@ -123,6 +125,8 @@ class BvbTracer extends MouseAdapter {
 	private SkeletonShape progress;
 
 	private Point pressPoint;
+	// the last mouse position on BVB's canvas, for the G keys (the path nearest the cursor)
+	private volatile Point mousePoint;
 	private boolean pressAltDown, pressShiftDown;
 	private BigVolumeBrowser attachedTo;
 	private JProgressBar status;
@@ -152,7 +156,9 @@ class BvbTracer extends MouseAdapter {
 		final JToolBar modes = AbstractBigViewer.createToolbar();
 		modes.setFloatable(false);
 		final ButtonGroup group = new ButtonGroup();
-		modes.add(modeButton(group, Mode.NONE, IconFactory.GLYPH.HAND, "<html>No tracing: click a path to select it,<br>Shift+click to add it to the selection or remove it"));
+		modes.add(modeButton(group, Mode.NONE, IconFactory.GLYPH.HAND, "<html>No tracing: click a path to select it,<br>Shift+click to add it to the selection or remove it.<br>"
+				+ "In any mode, G selects the path nearest the mouse, Shift+G adds it,<br>Alt+G deselects the last one, Shift+Alt+G all.<br>"
+				+ "Space toggles tracing; hold it to pause tracing"));
 		modes.add(modeButton(group, Mode.MANUAL, IconFactory.GLYPH.PEN, "<html>Manual tracing: click to add straight segments,<br>"
 				+ "double-click to finish, Alt+click on a path to branch from it"));
 		modes.add(modeButton(group, Mode.INTERACTIVE, IconFactory.GLYPH.ROUTE, "<html>Interactive tracing: click to add segments traced by SNT's search,<br>"
@@ -173,9 +179,9 @@ class BvbTracer extends MouseAdapter {
 		row.setFloatable(false);
 		row.add(actionButton(IconFactory.GLYPH.TAPE, SMALL_ICON_SCALE,
 				"<html>Continue extending the selected path:<br>clicks trace on from its end, double-click to finish", this::extendSelectedPath));
-		row.add(actionButton(IconFactory.GLYPH.UNDO, SMALL_ICON_SCALE, "Undo the last segment", this::undoLastSegment));
-		row.add(actionButton(IconFactory.GLYPH.CHECK_DOUBLE, SMALL_ICON_SCALE, "Finish the path (or double-click)", this::finishPath));
-		row.add(actionButton(IconFactory.GLYPH.TRASH, SMALL_ICON_SCALE, "Discard the path in progress", this::discardPath));
+		row.add(actionButton(IconFactory.GLYPH.UNDO, SMALL_ICON_SCALE, "Undo the last segment (Z or Ctrl+Z)", this::undoLastSegment));
+		row.add(actionButton(IconFactory.GLYPH.CHECK_DOUBLE, SMALL_ICON_SCALE, "Finish the path (Enter or double-click)", this::finishPath));
+		row.add(actionButton(IconFactory.GLYPH.TRASH, SMALL_ICON_SCALE, "Discard the path in progress (Esc)", this::discardPath));
 		row.addSeparator();
 		status = new JProgressBar();
 		status.setStringPainted(true);
@@ -249,9 +255,10 @@ class BvbTracer extends MouseAdapter {
 
 	/** listens to clicks on BVB's canvas (again after BVB restarts, the canvas is new) */
 	void attach(final BigVolumeBrowser bvb) {
-		if (attachedTo != null) attachedTo.bvvViewer.getDisplay().getComponent().removeMouseListener(this);
+		if (attachedTo != null) removeListeners(attachedTo);
 		attachedTo = bvb;
 		bvb.bvvViewer.getDisplay().getComponent().addMouseListener(this);
+		bvb.bvvViewer.getDisplay().getComponent().addMouseMotionListener(this);
 		installKeys(bvb);
 	}
 
@@ -262,20 +269,30 @@ class BvbTracer extends MouseAdapter {
 			attachedTo.getKeybindings().removeActionMap(KEYS_ID);
 		}
 		if (attachedTo != null && attachedTo.bvvViewer != null)
-			attachedTo.bvvViewer.getDisplay().getComponent().removeMouseListener(this);
+			removeListeners(attachedTo);
 		attachedTo = null;
 		progress = null;
+	}
+
+	private void removeListeners(final BigVolumeBrowser bvb) {
+		if (bvb.bvvViewer == null) return;
+		bvb.bvvViewer.getDisplay().getComponent().removeMouseListener(this);
+		bvb.bvvViewer.getDisplay().getComponent().removeMouseMotionListener(this);
 	}
 
 	// ---- keys ----
 
 	/**
-	 * The keys of SNT's image canvas and BVV viewer: Z or Ctrl+Z (Cmd+Z on macOS) undo the last segment, and Space
-	 * toggles tracing with a tap or pauses it while held. They go through BVB's key bindings, added after BVB's
-	 * own, so they take over Ctrl+Z, BVB's rotation about the view's Z axis (the Transform card still rotates),
-	 * and do nothing while a text field has the focus.
+	 * The keys of SNT's image canvas and BVV viewer: Z or Ctrl+Z (Cmd+Z on macOS) undo the last segment, Enter
+	 * finishes the path and Esc discards it, Space toggles tracing with a tap or pauses it while held, and G selects
+	 * the path nearest the cursor (Shift+G adds it, Alt+G deselects the last selected, Shift+Alt+G all). They go
+	 * through BVB's key bindings, added after BVB's own, so they take over Ctrl+Z, BVB's rotation about the view's
+	 * Z axis (the Transform card still rotates); Enter and Esc go on to BVB's own keys when no path is in progress
+	 * (Esc ends BVB's manual transform). They do nothing while a text field has the focus.
 	 */
 	private void installKeys(final BigVolumeBrowser bvb) {
+		bvb.getKeybindings().removeInputMap(KEYS_ID); // installed before (BVB restarted): see BVB's own keys only
+		bvb.getKeybindings().removeActionMap(KEYS_ID);
 		final InputMap keys = new InputMap();
 		final ActionMap actions = new ActionMap();
 		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, 0), "snt-undo-segment");
@@ -285,6 +302,20 @@ class BvbTracer extends MouseAdapter {
 		actions.put("snt-undo-segment", keyAction(() -> {
 			if (isPathInProgress()) undoLastSegment();
 		}));
+		final KeyStroke enter = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0);
+		keys.put(enter, "snt-finish-path");
+		actions.put("snt-finish-path", keyAction(orBvbKey(bvb, enter, this::finishPath)));
+		final KeyStroke esc = KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0);
+		keys.put(esc, "snt-discard-path");
+		actions.put("snt-discard-path", keyAction(orBvbKey(bvb, esc, this::discardPath)));
+		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, 0), "snt-select-nearest");
+		actions.put("snt-select-nearest", keyAction(() -> selectNearest(false)));
+		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, InputEvent.SHIFT_DOWN_MASK), "snt-add-nearest");
+		actions.put("snt-add-nearest", keyAction(() -> selectNearest(true)));
+		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, InputEvent.ALT_DOWN_MASK), "snt-deselect-last");
+		actions.put("snt-deselect-last", keyAction(() -> deselect(false)));
+		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, InputEvent.SHIFT_DOWN_MASK | InputEvent.ALT_DOWN_MASK), "snt-select-none");
+		actions.put("snt-select-none", keyAction(() -> deselect(true)));
 		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, 0, false), "snt-space-press");
 		actions.put("snt-space-press", keyAction(this::spacePressed));
 		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, 0, true), "snt-space-release");
@@ -293,11 +324,29 @@ class BvbTracer extends MouseAdapter {
 		bvb.getKeybindings().addActionMap(KEYS_ID, actions);
 	}
 
+	/**
+	 * runs the action while a path is in progress, otherwise what BVB binds to the same key (looked up now, before
+	 * SNT's keys are added, and run with BVB's action of that moment)
+	 */
+	private Runnable orBvbKey(final BigVolumeBrowser bvb, final KeyStroke key, final Runnable action) {
+		final Object bvbKey = bvb.getKeybindings().getConcatenatedInputMap().get(key);
+		return () -> {
+			if (isPathInProgress() || computing) {
+				action.run();
+				return;
+			}
+			final Action own = (bvbKey == null) ? null : bvb.getKeybindings().getConcatenatedActionMap().get(bvbKey);
+			if (own != null && own.isEnabled())
+				own.actionPerformed(new ActionEvent(bvb.bvvViewer.getDisplay().getComponent(), ActionEvent.ACTION_PERFORMED, null));
+		};
+	}
+
 	private static Action keyAction(final Runnable r) {
 		return new AbstractAction() {
 			@Override
 			public void actionPerformed(final ActionEvent e) {
-				if (e.getSource() instanceof JTextComponent
+				final AWTEvent key = EventQueue.getCurrentEvent(); // the key event (the action's source is the window)
+				if ((key instanceof KeyEvent && ((KeyEvent) key).getComponent() instanceof JTextComponent)
 						|| KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner() instanceof JTextComponent)
 					return; // typing in a field of BVB's cards
 				r.run();
@@ -354,7 +403,18 @@ class BvbTracer extends MouseAdapter {
 	// ---- clicks ----
 
 	@Override
+	public void mouseMoved(final MouseEvent e) {
+		mousePoint = e.getPoint();
+	}
+
+	@Override
+	public void mouseDragged(final MouseEvent e) {
+		mousePoint = e.getPoint();
+	}
+
+	@Override
 	public void mousePressed(final MouseEvent e) {
+		mousePoint = e.getPoint();
 		pressPoint = e.getPoint();
 		pressAltDown = e.isAltDown();
 		pressShiftDown = e.isShiftDown();
@@ -493,18 +553,63 @@ class BvbTracer extends MouseAdapter {
 	private void select(final SkeletonPick sp, final boolean shift) {
 		final Path clicked = (sp == null) ? null : snt.getPathAndFillManager().getPathFromID(sp.branchId);
 		if (clicked == null) return; // beside the paths: the selection stays (the click may have ended a rotation)
+		select(clicked, shift, true);
+	}
+
+	/** selects a path, or adds it to the selection; toggle: removes it instead if it is already selected */
+	private void select(final Path clicked, final boolean add, final boolean toggle) {
 		// the Path Manager lists the unfitted original of a fitted path (as SNT#selectPath does)
 		final Path entry = snt.getPathAndFillManager().isDeFactoPath(clicked) ? clicked : clicked.getUnfitted();
 		final Collection<Path> selected = snt.getSelectedPaths();
-		if (shift && selected.contains(entry)) {
+		if (add && toggle && selected.contains(entry)) {
 			final Set<Path> remaining = new HashSet<>(selected);
 			remaining.remove(entry);
 			snt.getUI().getPathManager().setSelectedPaths(remaining, this);
 			showStatus(entry.getName() + " deselected");
 			return;
 		}
-		snt.selectPath(clicked, shift);
+		snt.selectPath(clicked, add);
 		showStatus(entry.getName() + " selected");
+	}
+
+	/** G and Shift+G, as in SNT: selects the path nearest the cursor on the screen, however far, or adds it */
+	private void selectNearest(final boolean add) {
+		final BigVolumeBrowser bvb = attachedTo;
+		final Point at = mousePoint;
+		if (bvb == null || snt.getUI() == null) return;
+		if (at == null) {
+			showStatus("Move the mouse over the view first");
+			return;
+		}
+		new SwingWorker<SkeletonPick, Void>() {
+			@Override
+			protected SkeletonPick doInBackground() {
+				return bvb.pickNearestSkeleton(at);
+			}
+
+			@Override
+			protected void done() {
+				try {
+					final SkeletonPick sp = get();
+					final Path nearest = (sp == null) ? null : snt.getPathAndFillManager().getPathFromID(sp.branchId);
+					if (nearest == null) showStatus("No paths shown");
+					else select(nearest, add, false);
+				} catch (final Exception ex) {
+					showStatus("Selection failed: " + ex.getMessage());
+				}
+			}
+		}.execute();
+	}
+
+	/** Alt+G and Shift+Alt+G, as in SNT: deselects the path selected last, or all */
+	private void deselect(final boolean all) {
+		if (snt.getUI() == null) return;
+		if (all) {
+			showStatus(snt.selectNone() ? "Selection cleared" : "Nothing selected");
+			return;
+		}
+		final Path last = snt.deselectLastPath();
+		showStatus(last == null ? "Nothing selected" : last.getName() + " deselected");
 	}
 
 	// ---- tracing ----
