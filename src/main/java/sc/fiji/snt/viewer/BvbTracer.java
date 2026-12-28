@@ -101,6 +101,7 @@ class BvbTracer extends MouseAdapter {
 
 	private final SNT snt;
 	private final Bvb viewer;
+	private final BvbMenu menu;
 	private volatile Mode mode = Mode.NONE;
 	// the tracing mode a Space tap turns back on
 	private Mode lastTracingMode = Mode.MANUAL;
@@ -135,6 +136,7 @@ class BvbTracer extends MouseAdapter {
 	BvbTracer(final SNT snt, final Bvb viewer) {
 		this.snt = snt;
 		this.viewer = viewer;
+		this.menu = new BvbMenu(snt, this);
 	}
 
 	// ---- controls in SNT's card ----
@@ -229,7 +231,7 @@ class BvbTracer extends MouseAdapter {
 		if (b != null && !b.isSelected()) b.setSelected(true);
 	}
 
-	private void showStatus(final String msg) {
+	void showStatus(final String msg) {
 		if (status == null) return;
 		SwingUtilities.invokeLater(() -> {
 			status.setString(msg);
@@ -259,6 +261,7 @@ class BvbTracer extends MouseAdapter {
 		attachedTo = bvb;
 		bvb.bvvViewer.getDisplay().getComponent().addMouseListener(this);
 		bvb.bvvViewer.getDisplay().getComponent().addMouseMotionListener(this);
+		menu.install(bvb.bvvViewer.getDisplay().getComponent());
 		installKeys(bvb);
 	}
 
@@ -278,6 +281,7 @@ class BvbTracer extends MouseAdapter {
 		if (bvb.bvvViewer == null) return;
 		bvb.bvvViewer.getDisplay().getComponent().removeMouseListener(this);
 		bvb.bvvViewer.getDisplay().getComponent().removeMouseMotionListener(this);
+		menu.uninstall(bvb.bvvViewer.getDisplay().getComponent());
 	}
 
 	// ---- keys ----
@@ -309,9 +313,9 @@ class BvbTracer extends MouseAdapter {
 		keys.put(esc, "snt-discard-path");
 		actions.put("snt-discard-path", keyAction(orBvbKey(bvb, esc, this::discardPath)));
 		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, 0), "snt-select-nearest");
-		actions.put("snt-select-nearest", keyAction(() -> selectNearest(false)));
+		actions.put("snt-select-nearest", keyAction(() -> selectNearest(mousePoint, false)));
 		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, InputEvent.SHIFT_DOWN_MASK), "snt-add-nearest");
-		actions.put("snt-add-nearest", keyAction(() -> selectNearest(true)));
+		actions.put("snt-add-nearest", keyAction(() -> selectNearest(mousePoint, true)));
 		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, InputEvent.ALT_DOWN_MASK), "snt-deselect-last");
 		actions.put("snt-deselect-last", keyAction(() -> deselect(false)));
 		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, InputEvent.SHIFT_DOWN_MASK | InputEvent.ALT_DOWN_MASK), "snt-select-none");
@@ -400,6 +404,21 @@ class BvbTracer extends MouseAdapter {
 		return previousNode != null || tempPath != null;
 	}
 
+	/** manual or interactive tracing on */
+	boolean isTracing() {
+		return mode != Mode.NONE;
+	}
+
+	/** SNT's search is tracing a segment */
+	boolean isComputing() {
+		return computing;
+	}
+
+	/** the BVB the tracer listens to, or null */
+	BigVolumeBrowser bvb() {
+		return attachedTo;
+	}
+
 	// ---- clicks ----
 
 	@Override
@@ -437,8 +456,14 @@ class BvbTracer extends MouseAdapter {
 			return;
 		}
 		if (computing) return; // a segment is still being traced
-		final boolean fork = e.isAltDown() || pressAltDown;
-		final Point at = e.getPoint();
+		traceAt(e.getPoint(), e.isAltDown() || pressAltDown);
+	}
+
+	/**
+	 * A tracing click at a canvas point: starts a path, or a branch if fork (Alt+click or the menu's "Fork"), or
+	 * traces a segment to it.
+	 */
+	void traceAt(final Point at, final boolean fork) {
 		// picking reads pixels: off the Swing thread
 		new SwingWorker<Object[], Void>() {
 			@Override
@@ -461,14 +486,14 @@ class BvbTracer extends MouseAdapter {
 	}
 
 	/** SNT paused, tracing paused, loading or saving: clicks do nothing (as in SNT's other viewers) */
-	private boolean isSntBusy() {
+	boolean isSntBusy() {
 		if (snt.getUI() == null) return false;
 		final int state = snt.getUI().getState();
 		return state == SNTUI.LOADING || state == SNTUI.SAVING || state == SNTUI.TRACING_PAUSED || state == SNTUI.SNT_PAUSED;
 	}
 
 	/** the BVB source of SNT's tracing channel, or null (then any visible volume) */
-	private BvvStackSource<?> tracingSource() {
+	BvvStackSource<?> tracingSource() {
 		final List<BvvStackSource<?>> sources = viewer.getImageSources();
 		final int c = snt.getChannel() - 1;
 		return (c >= 0 && c < sources.size()) ? sources.get(c) : null;
@@ -572,10 +597,9 @@ class BvbTracer extends MouseAdapter {
 		showStatus(entry.getName() + " selected");
 	}
 
-	/** G and Shift+G, as in SNT: selects the path nearest the cursor on the screen, however far, or adds it */
-	private void selectNearest(final boolean add) {
+	/** G and Shift+G, as in SNT: selects the path nearest a canvas point on the screen, however far, or adds it */
+	void selectNearest(final Point at, final boolean add) {
 		final BigVolumeBrowser bvb = attachedTo;
-		final Point at = mousePoint;
 		if (bvb == null || snt.getUI() == null) return;
 		if (at == null) {
 			showStatus("Move the mouse over the view first");
@@ -602,7 +626,7 @@ class BvbTracer extends MouseAdapter {
 	}
 
 	/** Alt+G and Shift+Alt+G, as in SNT: deselects the path selected last, or all */
-	private void deselect(final boolean all) {
+	void deselect(final boolean all) {
 		if (snt.getUI() == null) return;
 		if (all) {
 			showStatus(snt.selectNone() ? "Selection cleared" : "Nothing selected");
