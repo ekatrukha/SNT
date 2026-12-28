@@ -27,7 +27,9 @@ import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.KeyboardFocusManager;
 import java.awt.Point;
+import java.awt.Toolkit;
 import java.awt.event.ActionEvent;
+import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
@@ -268,14 +270,18 @@ class BvbTracer extends MouseAdapter {
 	// ---- keys ----
 
 	/**
-	 * The keys of SNT's image canvas and BVV viewer: Z undoes the last segment (BVB's Ctrl+Z rotates the view, and
-	 * plain Z only picks the axis of the arrow keys), and Space toggles tracing with a tap or pauses it while held.
-	 * They go through BVB's key bindings, as BVB's own keys, and do nothing while a text field has the focus.
+	 * The keys of SNT's image canvas and BVV viewer: Z or Ctrl+Z (Cmd+Z on macOS) undo the last segment, and Space
+	 * toggles tracing with a tap or pauses it while held. They go through BVB's key bindings, added after BVB's
+	 * own, so they take over Ctrl+Z, BVB's rotation about the view's Z axis (the Transform card still rotates),
+	 * and do nothing while a text field has the focus.
 	 */
 	private void installKeys(final BigVolumeBrowser bvb) {
 		final InputMap keys = new InputMap();
 		final ActionMap actions = new ActionMap();
 		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, 0), "snt-undo-segment");
+		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, InputEvent.CTRL_DOWN_MASK), "snt-undo-segment");
+		keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx()),
+				"snt-undo-segment");
 		actions.put("snt-undo-segment", keyAction(() -> {
 			if (isPathInProgress()) undoLastSegment();
 		}));
