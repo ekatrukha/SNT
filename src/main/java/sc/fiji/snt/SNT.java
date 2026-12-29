@@ -4254,8 +4254,10 @@ public class SNT extends MultiDThreePanes implements
 				if (onSubmit != null) onSubmit.accept(result);
 				result.get();
 				pathResult = search.getResult();
-			} catch (InterruptedException | ExecutionException | IllegalArgumentException
-					| CancellationException e) {
+			} catch (final CancellationException e) {
+				SNTUtils.log("Trace cancelled"); // requested by the user (see onSubmit): not an error
+				return null;
+			} catch (InterruptedException | ExecutionException | IllegalArgumentException e) {
 				SNTUtils.error("Error during trace", e);
 			}
 			if (pathResult == null) {
