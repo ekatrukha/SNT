@@ -33,7 +33,8 @@ class BvbSettings {
 
 	static final double DEFAULT_PATH_RADIUS = 3, DEFAULT_SPOT_RADIUS = 3;
 	static final int DEFAULT_TRACE_REGION = 100;
-	static final RecenterStrategy DEFAULT_RECENTER = RecenterStrategy.NEVER;
+	static final RecenterStrategy DEFAULT_RECENTER = RecenterStrategy.ADAPTIVE;
+	static final boolean DEFAULT_TRACE_BOX = true, DEFAULT_TRACE_ZOOM = true;
 
 	private static final String PATH_RADIUS = "bvb.pathRadius", USE_PATH_RADII = "bvb.usePathRadii",
 			SPOT_RADIUS = "bvb.spotRadius", RECENTER = "bvb.recenter", TRACE_BOX = "bvb.traceBox",
@@ -43,7 +44,7 @@ class BvbSettings {
 	private double spotRadius = DEFAULT_SPOT_RADIUS;
 	private boolean usePathRadii = true;
 	private RecenterStrategy recenter = DEFAULT_RECENTER;
-	private boolean traceBox, traceZoom;
+	private boolean traceBox = DEFAULT_TRACE_BOX, traceZoom = DEFAULT_TRACE_ZOOM;
 	private int traceRegionSize = DEFAULT_TRACE_REGION;
 
 	/** @return the settings of the last session */
@@ -52,8 +53,8 @@ class BvbSettings {
 		s.pathRadius = size(PATH_RADIUS, DEFAULT_PATH_RADIUS);
 		s.spotRadius = size(SPOT_RADIUS, DEFAULT_SPOT_RADIUS);
 		s.usePathRadii = SNTPrefs.getBoolean(Bvb.class, USE_PATH_RADII, true);
-		s.traceBox = SNTPrefs.getBoolean(Bvb.class, TRACE_BOX, false);
-		s.traceZoom = SNTPrefs.getBoolean(Bvb.class, TRACE_ZOOM, false);
+		s.traceBox = SNTPrefs.getBoolean(Bvb.class, TRACE_BOX, DEFAULT_TRACE_BOX);
+		s.traceZoom = SNTPrefs.getBoolean(Bvb.class, TRACE_ZOOM, DEFAULT_TRACE_ZOOM);
 		s.traceRegionSize = (int) size(TRACE_REGION, DEFAULT_TRACE_REGION);
 		try {
 			s.recenter = RecenterStrategy.valueOf(SNTPrefs.get(Bvb.class, RECENTER, DEFAULT_RECENTER.name()));

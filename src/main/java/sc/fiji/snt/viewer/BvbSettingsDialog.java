@@ -161,8 +161,8 @@ class BvbSettingsDialog extends JDialog {
 		pathRadius.setValue(BvbSettings.DEFAULT_PATH_RADIUS);
 		spotRadius.setValue(BvbSettings.DEFAULT_SPOT_RADIUS);
 		if (!usePathRadii.isSelected()) usePathRadii.doClick();
-		traceBox.setSelected(false);
-		traceZoom.setSelected(false);
+		traceBox.setSelected(BvbSettings.DEFAULT_TRACE_BOX);
+		traceZoom.setSelected(BvbSettings.DEFAULT_TRACE_ZOOM);
 		traceRegion.setValue(BvbSettings.DEFAULT_TRACE_REGION);
 		recenter.setSelectedItem(BvbSettings.DEFAULT_RECENTER);
 	}
