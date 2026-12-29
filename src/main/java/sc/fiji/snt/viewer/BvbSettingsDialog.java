@@ -50,9 +50,13 @@ class BvbSettingsDialog extends JDialog {
 
 	private static final long serialVersionUID = 1L;
 
+	private static final String TUBES = "Tubes", LINES = "Lines";
+
 	private final Bvb viewer;
 	private final BvbSettings settings;
-	private final JSpinner pathRadius, spotRadius;
+	private final JComboBox<String> pathStyle;
+	private final JLabel pathSizeLabel = new JLabel();
+	private final JSpinner pathSize, spotRadius;
 	private final JCheckBox usePathRadii;
 	private final JComboBox<RecenterStrategy> recenter;
 	private final JCheckBox traceBox, traceZoom;
@@ -66,11 +70,18 @@ class BvbSettingsDialog extends JDialog {
 		super(owner, "SNT Settings", false);
 		this.viewer = viewer;
 		this.settings = viewer.getSettings();
-		pathRadius = radiusSpinner(settings.getPathRadius(), "<html>Tube radius of paths without radii (e.g., traced ones), in voxels.<br>"
+		pathStyle = new JComboBox<>(new String[] { TUBES, LINES });
+		pathStyle.setSelectedItem(settings.isLines() ? LINES : TUBES);
+		pathStyle.setToolTipText("<html>How paths are drawn, now and later:"
+				+ "<br>&nbsp;&nbsp;<b>Tubes</b>: In 3D, thicker when zoomed in"
+				+ "<br>&nbsp;&nbsp;<b>Lines</b>: As wide on the screen at any zoom, lighter for large reconstructions.<br>"
+				+ "&nbsp;&nbsp;Inside bright, thick structures the image hides them, except while tracing</html>");
+		pathSize = sizeSpinner(settings.getPathSize(), "<html><b>Tubes</b>: Radius of paths without radii (e.g., traced ones), in voxels<br>"
+				+ "<b>Lines</b>: Width in pixels on the screen, the same at any zoom<br>"
 				+ "Applies to all paths shown, now and later");
 		usePathRadii = new JCheckBox("Use the radii of paths that have them", settings.isUsePathRadii());
 		usePathRadii.setToolTipText("If off, all paths are drawn with the radius above");
-		spotRadius = radiusSpinner(settings.getSpotRadius(), "Radius of the spots at tracing clicks, in voxels");
+		spotRadius = sizeSpinner(settings.getSpotRadius(), "Radius of the spots at tracing clicks, in voxels");
 		recenter = new JComboBox<>(RecenterStrategy.values());
 		recenter.setSelectedItem(settings.getRecenter());
 		recenter.setRenderer(new RecenterRenderer());
@@ -90,6 +101,7 @@ class BvbSettingsDialog extends JDialog {
 		traceZoom.setToolTipText("<html>Zoom in on the first click of a path (if not closer already), and go back to the view<br>"
 				+ "from before when the path is finished or discarded. In between, <i>Never</i> centering<br>"
 				+ "acts as <i>When Needed</i>, so that the path stays in view");
+		showPathSize();
 		listen();
 		add(form(), BorderLayout.CENTER);
 		add(buttons(), BorderLayout.SOUTH);
@@ -99,7 +111,8 @@ class BvbSettingsDialog extends JDialog {
 	}
 
 	private void listen() {
-		pathRadius.addChangeListener(e -> viewer.setPathRadiusVoxels((Double) pathRadius.getValue()));
+		pathStyle.addActionListener(e -> applyPathStyle());
+		pathSize.addChangeListener(e -> viewer.setPathSize((Double) pathSize.getValue()));
 		usePathRadii.addActionListener(e -> viewer.setUsePathRadii(usePathRadii.isSelected()));
 		spotRadius.addChangeListener(e -> viewer.setSpotRadiusVoxels((Double) spotRadius.getValue()));
 		traceBox.addItemListener(e -> applyTraceBox());
@@ -108,11 +121,26 @@ class BvbSettingsDialog extends JDialog {
 		recenter.addActionListener(e -> settings.setRecenter((RecenterStrategy) recenter.getSelectedItem()));
 	}
 
+	private void applyPathStyle() {
+		viewer.setLines(isLines());
+		showPathSize();
+	}
+
+	private boolean isLines() {
+		return LINES.equals(pathStyle.getSelectedItem());
+	}
+
+	/** the same number is the radius of tubes and the width of lines, which have no radii of their own */
+	private void showPathSize() {
+		pathSizeLabel.setText(isLines() ? "Line width (pixels):" : "Path radius (voxels):");
+		usePathRadii.setEnabled(!isLines());
+	}
+
 	private void applyTraceBox() {
 		viewer.setTraceBox(traceBox.isSelected(), (Integer) traceRegion.getValue());
 	}
 
-	private static JSpinner radiusSpinner(final double value, final String tip) {
+	private static JSpinner sizeSpinner(final double value, final String tip) {
 		final JSpinner spinner = new JSpinner(new SpinnerNumberModel(Math.clamp(value, .1, 100), .1, 100, .5));
 		spinner.setEditor(new JSpinner.NumberEditor(spinner, "0.0"));
 		spinner.setToolTipText(tip);
@@ -122,13 +150,14 @@ class BvbSettingsDialog extends JDialog {
 	private JComponent form() {
 		final JPanel form = new JPanel(new GridBagLayout());
 		form.setBorder(BorderFactory.createEmptyBorder(10, 10, 0, 10));
-		addRow(form, 0, new JLabel("Path radius (voxels):"), pathRadius);
-		addRow(form, 1, null, usePathRadii);
-		addRow(form, 2, new JLabel("Click spot radius (voxels):"), spotRadius);
-		addRow(form, 3, new JLabel("Center view on click:"), recenter);
-		addRow(form, 4, new JLabel("Trace region (voxels):"), traceRegion);
-		addRow(form, 5, null, traceBox);
-		addRow(form, 6, null, traceZoom);
+		addRow(form, 0, new JLabel("Draw paths as:"), pathStyle);
+		addRow(form, 1, pathSizeLabel, pathSize);
+		addRow(form, 2, null, usePathRadii);
+		addRow(form, 3, new JLabel("Click spot radius (voxels):"), spotRadius);
+		addRow(form, 4, new JLabel("Center view on click:"), recenter);
+		addRow(form, 5, new JLabel("Trace region (voxels):"), traceRegion);
+		addRow(form, 6, null, traceBox);
+		addRow(form, 7, null, traceZoom);
 		return form;
 	}
 
@@ -158,9 +187,10 @@ class BvbSettingsDialog extends JDialog {
 	}
 
 	private void restoreDefaults() {
-		pathRadius.setValue(BvbSettings.DEFAULT_PATH_RADIUS);
+		pathStyle.setSelectedItem(BvbSettings.DEFAULT_LINES ? LINES : TUBES);
+		pathSize.setValue(BvbSettings.DEFAULT_PATH_SIZE);
 		spotRadius.setValue(BvbSettings.DEFAULT_SPOT_RADIUS);
-		if (!usePathRadii.isSelected()) usePathRadii.doClick();
+		if (!usePathRadii.isSelected()) usePathRadii.doClick(); // enabled: the paths are tubes again
 		traceBox.setSelected(BvbSettings.DEFAULT_TRACE_BOX);
 		traceZoom.setSelected(BvbSettings.DEFAULT_TRACE_ZOOM);
 		traceRegion.setValue(BvbSettings.DEFAULT_TRACE_REGION);

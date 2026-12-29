@@ -32,6 +32,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import javax.swing.JButton;
@@ -94,7 +96,7 @@ public class Bvb {
 	/** the settings of SNT's card (without SNT: the defaults, as there is no card) */
 	private final BvbSettings settings;
 	private BvbSettingsDialog settingsDialog;
-	private final java.util.concurrent.atomic.AtomicBoolean pathRadiiPending = new java.util.concurrent.atomic.AtomicBoolean();
+	private final AtomicBoolean pathSizesPending = new AtomicBoolean(), pathStylePending = new AtomicBoolean();
 	/** tracing by clicks in BVB (SNT's card), created with the first BVB window */
 	private BvbTracer tracer;
 
@@ -687,7 +689,7 @@ public class Bvb {
 	 *         BVB's automatic radius)
 	 */
 	public double getDefaultPathRadius() {
-		return (defaultPathRadius > 0) ? defaultPathRadius : settings.getPathRadius() * voxelSize();
+		return (defaultPathRadius > 0) ? defaultPathRadius : settings.getPathSize() * voxelSize();
 	}
 
 	/**
@@ -697,7 +699,7 @@ public class Bvb {
 	 */
 	public void setDefaultPathRadius(final double radius) {
 		defaultPathRadius = radius;
-		requestPathRadii();
+		requestPathSizes();
 	}
 
 	private double defaultPathRadius;
@@ -725,14 +727,23 @@ public class Bvb {
 		settingsDialog.toFront();
 	}
 
-	void setPathRadiusVoxels(final double voxels) {
-		settings.setPathRadius(voxels);
+	/** draws all paths as lines or as tubes: those shown, later ones and the one in progress */
+	void setLines(final boolean lines) {
+		settings.setLines(lines);
+		updatePaths(pathStylePending, this::applyPathStyle);
+		if (tracer != null) tracer.showProgress();
+	}
+
+	/** sets the radius of tubes (voxels) and the width of lines (pixels), also of a line in progress */
+	void setPathSize(final double size) {
+		settings.setPathSize(size);
 		setDefaultPathRadius(0);
+		if (tracer != null) tracer.showProgress();
 	}
 
 	void setUsePathRadii(final boolean use) {
 		settings.setUsePathRadii(use);
-		requestPathRadii();
+		requestPathSizes();
 	}
 
 	void setSpotRadiusVoxels(final double voxels) {
@@ -746,24 +757,47 @@ public class Bvb {
 		if (tracer != null) tracer.showProgress();
 	}
 
-	/** gives all paths shown the radii of the settings, off the EDT: it rebuilds their meshes */
-	private void requestPathRadii() {
-		if (!isOpen() || !pathRadiiPending.compareAndSet(false, true)) return;
+	/** gives all paths shown the radii and the line width of the settings */
+	private void requestPathSizes() {
+		updatePaths(pathSizesPending, this::applySizes);
+	}
+
+	/**
+	 * Applies a changed setting to all paths shown, off the EDT: it rebuilds their geometry.
+	 *
+	 * @param pending whether a round for this setting is waiting to start (which then takes the latest value)
+	 */
+	private void updatePaths(final AtomicBoolean pending, final Consumer<SkeletonShape> setting) {
+		if (!isOpen() || !pending.compareAndSet(false, true)) return;
 		new Thread(() -> {
 			synchronized (rendered) {
-				pathRadiiPending.set(false); // a change from here on needs another round
-				for (final Rendered r : rendered.values()) applyRadii(r.shape);
+				pending.set(false); // a change from here on needs another round
+				for (final Rendered r : rendered.values()) setting.accept(r.shape);
 			}
 			final BigVolumeBrowser b = getBVB();
 			if (b != null) b.repaintBVV();
-		}, "SNT BVB path radii").start();
+		}, "SNT BVB path settings").start();
+	}
+
+	/**
+	 * Only for new paths and when the setting changes: the user can also choose tubes or lines per tree in BVB's own
+	 * cards, which syncs and changes of the radii leave as it is.
+	 */
+	void applyPathStyle(final SkeletonShape shape) {
+		shape.setSkeletonRenderMode(settings.isLines() ? SkeletonShape.RENDER_LINES : SkeletonShape.RENDER_TUBES);
+	}
+
+	/** the same number as the radius of tubes, but in pixels */
+	void applyLineWidth(final SkeletonShape shape) {
+		shape.setLineWidth((float) settings.getPathSize());
 	}
 
 	/**
 	 * Traced paths have no radii: BVB's automatic radius (half the node spacing) would hide them inside the structure
 	 * they follow.
 	 */
-	private void applyRadii(final SkeletonShape shape) {
+	private void applySizes(final SkeletonShape shape) {
+		applyLineWidth(shape);
 		shape.setUseRadii(settings.isUsePathRadii());
 		final double radius = getDefaultPathRadius();
 		if (Double.compare(radius, shape.getDefaultRadius()) != 0) shape.setDefaultRadius(radius);
@@ -893,7 +927,8 @@ public class Bvb {
 					final boolean focus = rendered.isEmpty() && images.isEmpty();
 					final SkeletonShape shape = b.addSkeleton(e.getKey(), data, focus);
 					if (part.timePoint >= 0) shape.setTimePoint(part.timePoint);
-					applyRadii(shape);
+					applyPathStyle(shape);
+					applySizes(shape);
 					rendered.put(e.getKey(), new Rendered(shape, geometryHash, colorHash));
 				} else if (old.geometryHash != geometryHash) {
 					b.replaceSkeleton(old.shape, data);

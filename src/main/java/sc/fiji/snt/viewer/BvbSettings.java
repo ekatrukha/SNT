@@ -27,20 +27,22 @@ import sc.fiji.snt.viewer.AbstractBigViewer.RecenterStrategy;
 
 /**
  * The settings of SNT's card in BVB ({@link BvbSettingsDialog}), remembered between sessions. Sizes are in voxels, so
- * that they suit any image (radii: of the smallest voxel size).
+ * that they suit any image (radii: of the smallest voxel size). Only the width of lines is in pixels.
  */
 class BvbSettings {
 
-	static final double DEFAULT_PATH_RADIUS = 3, DEFAULT_SPOT_RADIUS = 3;
+	static final double DEFAULT_PATH_SIZE = 3, DEFAULT_SPOT_RADIUS = 3;
 	static final int DEFAULT_TRACE_REGION = 100;
 	static final RecenterStrategy DEFAULT_RECENTER = RecenterStrategy.ADAPTIVE;
 	static final boolean DEFAULT_TRACE_BOX = true, DEFAULT_TRACE_ZOOM = true;
+	static final boolean DEFAULT_LINES = false;
 
-	private static final String PATH_RADIUS = "bvb.pathRadius", USE_PATH_RADII = "bvb.usePathRadii",
+	private static final String PATH_SIZE = "bvb.pathRadius", USE_PATH_RADII = "bvb.usePathRadii",
 			SPOT_RADIUS = "bvb.spotRadius", RECENTER = "bvb.recenter", TRACE_BOX = "bvb.traceBox",
-			TRACE_REGION = "bvb.traceBoxSize", TRACE_ZOOM = "bvb.traceZoom";
+			TRACE_REGION = "bvb.traceBoxSize", TRACE_ZOOM = "bvb.traceZoom", LINES = "bvb.lines";
 
-	private double pathRadius = DEFAULT_PATH_RADIUS;
+	private boolean lines = DEFAULT_LINES;
+	private double pathSize = DEFAULT_PATH_SIZE;
 	private double spotRadius = DEFAULT_SPOT_RADIUS;
 	private boolean usePathRadii = true;
 	private RecenterStrategy recenter = DEFAULT_RECENTER;
@@ -50,7 +52,8 @@ class BvbSettings {
 	/** @return the settings of the last session */
 	static BvbSettings load() {
 		final BvbSettings s = new BvbSettings();
-		s.pathRadius = size(PATH_RADIUS, DEFAULT_PATH_RADIUS);
+		s.lines = SNTPrefs.getBoolean(Bvb.class, LINES, DEFAULT_LINES);
+		s.pathSize = size(PATH_SIZE, DEFAULT_PATH_SIZE);
 		s.spotRadius = size(SPOT_RADIUS, DEFAULT_SPOT_RADIUS);
 		s.usePathRadii = SNTPrefs.getBoolean(Bvb.class, USE_PATH_RADII, true);
 		s.traceBox = SNTPrefs.getBoolean(Bvb.class, TRACE_BOX, DEFAULT_TRACE_BOX);
@@ -73,14 +76,27 @@ class BvbSettings {
 		}
 	}
 
-	/** @return the tube radius of paths without radii, or of all paths if {@link #isUsePathRadii()} is off */
-	double getPathRadius() {
-		return pathRadius;
+	/** @return whether paths are drawn as lines (all of the same width on the screen) instead of tubes */
+	boolean isLines() {
+		return lines;
 	}
 
-	void setPathRadius(final double voxels) {
-		pathRadius = voxels;
-		SNTPrefs.put(Bvb.class, PATH_RADIUS, "" + voxels);
+	void setLines(final boolean asLines) {
+		lines = asLines;
+		SNTPrefs.put(Bvb.class, LINES, asLines);
+	}
+
+	/**
+	 * @return how thick paths are drawn. Tubes: the radius in voxels of paths without radii, or of all paths if
+	 *         {@link #isUsePathRadii()} is off; lines: the width in pixels on the screen
+	 */
+	double getPathSize() {
+		return pathSize;
+	}
+
+	void setPathSize(final double size) {
+		pathSize = size;
+		SNTPrefs.put(Bvb.class, PATH_SIZE, "" + size);
 	}
 
 	/** @return whether paths that have radii are drawn with them */

@@ -83,7 +83,8 @@ import sc.fiji.snt.util.PointInImage;
  * volumetric or surface, clipping), the first click starts a path, the next ones add segments, traced by SNT
  * (A* in interactive mode, straight lines in manual mode);</li>
  * <li>on a time-lapse, SNT traces on the frame BVB shows ({@link BvbFrameLoader});</li>
- * <li>a double-click finishes the path and adds it to the Path Manager; Alt+click on an existing path starts
+ * <li>a double-click adds a last segment, finishes the path and adds it to the Path Manager (Enter finishes it
+ * without another segment); Alt+click on an existing path starts
  * a branch from it (BVB's skeleton picking: the branch id is the path id);</li>
  * <li>the path in progress shows in BVB ({@link BvbTracingPreview}); while it exists, BVB does not restart.</li>
  * </ul>
@@ -101,8 +102,8 @@ class BvbTracer extends MouseAdapter {
 	private final Bvb viewer;
 	private final BvbMenu menu;
 	private volatile Mode mode = Mode.NONE;
-	// the tracing mode a Space tap turns back on
-	private Mode lastTracingMode = Mode.MANUAL;
+	// the tracing mode a Space tap turns on: interactive at first, then the last one used (as SNT's BDV and BVV viewers)
+	private Mode lastTracingMode = Mode.INTERACTIVE;
 	private final EnumMap<Mode, JToggleButton> modeButtons = new EnumMap<>(Mode.class);
 	// Space: a tap toggles tracing, a hold pauses it until released
 	private static final int SPACE_HOLD_MS = 200; // as SNT's BVV viewer
@@ -125,8 +126,6 @@ class BvbTracer extends MouseAdapter {
 	/** the frame (1-based) of the path in progress */
 	private int pathFrame = 1;
 	private final BvbFrameLoader frames;
-	/** the last single click: the first half of a double-click, if one follows */
-	private TracingClick lastClick;
 	private volatile Future<?> search;
 	/** the click a segment is being traced to */
 	private Path.PathNode target;
@@ -173,7 +172,7 @@ class BvbTracer extends MouseAdapter {
 		final ButtonGroup group = new ButtonGroup();
 		modes.add(modeButton(group, Mode.NONE, IconFactory.GLYPH.HAND, "<html>No tracing: click a path to select it,<br>Shift+click to add it to the selection or remove it.<br>"
 				+ "In any mode, G selects the path nearest the mouse, Shift+G adds it,<br>Alt+G deselects the last one, Shift+Alt+G all.<br>"
-				+ "Space toggles tracing; hold it to pause tracing"));
+				+ "Space toggles tracing (the mode used last, interactive at first); hold it to pause tracing"));
 		modes.add(modeButton(group, Mode.MANUAL, IconFactory.GLYPH.PEN, "<html>Manual tracing: click to add straight segments,<br>"
 				+ "double-click to finish, Alt+click on a path to branch from it"));
 		modes.add(modeButton(group, Mode.INTERACTIVE, IconFactory.GLYPH.ROUTE, "<html>Interactive tracing: click to add segments traced by SNT's search,<br>"
@@ -195,7 +194,7 @@ class BvbTracer extends MouseAdapter {
 		row.add(actionButton(IconFactory.GLYPH.TAPE, SMALL_ICON_SCALE,
 				"<html>Continue extending the selected path:<br>clicks trace on from its end, double-click to finish", this::extendSelectedPath));
 		row.add(actionButton(IconFactory.GLYPH.UNDO, SMALL_ICON_SCALE, "Undo the last segment (Z or Ctrl+Z)", this::undoLastSegment));
-		row.add(actionButton(IconFactory.GLYPH.CHECK_DOUBLE, SMALL_ICON_SCALE, "Finish the path (Enter or double-click)", this::finishPath));
+		row.add(actionButton(IconFactory.GLYPH.CHECK_DOUBLE, SMALL_ICON_SCALE, "<html>Finish the path (Enter)<br>A double-click adds a segment and finishes", this::finishPath));
 		row.add(actionButton(IconFactory.GLYPH.TRASH, SMALL_ICON_SCALE, "Discard the path in progress (Esc)", this::discardPath));
 		row.addSeparator();
 		status = new JProgressBar();
@@ -393,6 +392,10 @@ class BvbTracer extends MouseAdapter {
 		if (spaceTimer != null) { // a tap: toggles tracing, keeping the path in progress
 			spaceTimer.stop();
 			spaceTimer = null;
+			if (mode == Mode.NONE && lastTracingMode == Mode.INTERACTIVE && !snt.accessToValidImageData()) {
+				showStatus("No image to search: choose manual tracing");
+				return;
+			}
 			switchMode(mode == Mode.NONE ? lastTracingMode : Mode.NONE);
 			showStatus(mode == Mode.NONE ? "Tracing off: Space to turn it on" : resumeMessage());
 			return;
@@ -465,42 +468,12 @@ class BvbTracer extends MouseAdapter {
 		}
 		if (isSntBusy()) return;
 		if (e.getClickCount() >= 2) {
-			finishByDoubleClick();
+			finishPath(); // after the segment its first click has started (that one may still be running)
 			return;
 		}
-		lastClick = null;
 		if (computing) return; // a segment is still being traced
 		if (centering.isMoving()) return; // the click would land where the point was a moment ago
 		traceAt(e.getPoint(), e.isAltDown() || pressAltDown);
-	}
-
-	/** A click that traces, and what became of it: a double-click takes back what its first click did. */
-	private static final class TracingClick {
-		/** whether the path had segments already (otherwise the click makes its first one, which a double-click keeps) */
-		final boolean addsToSegments;
-		/** taken back: what it finds or traces is not used */
-		boolean dropped;
-		/** its segment is part of the path */
-		boolean traced;
-
-		TracingClick(final boolean addsToSegments) {
-			this.addsToSegments = addsToSegments;
-		}
-	}
-
-	/**
-	 * Finishes the path without a segment to the double-click itself, which its first click has started. A path
-	 * without segments keeps it: a click and then a double-click make a path between the two points.
-	 */
-	private void finishByDoubleClick() {
-		final TracingClick first = lastClick;
-		lastClick = null;
-		if (first != null && first.addsToSegments) {
-			first.dropped = true;
-			if (first.traced) removeLastSegment();
-			else cancelSearch();
-		}
-		finishPath(); // once the click or the search running now is over
 	}
 
 	/**
@@ -519,9 +492,7 @@ class BvbTracer extends MouseAdapter {
 		// a click that continues a path lands on the structure nearest to its last node in depth, not on a brighter one
 		// in front of or behind it
 		final double[] near = starts ? null : new double[] { previousNode.x, previousNode.y, previousNode.z };
-		final TracingClick click = new TracingClick(!segmentSizes.isEmpty());
 		final int path = pathCount;
-		lastClick = click;
 		computing = true;
 		// picking reads pixels: off the Swing thread
 		new SwingWorker<Object[], Void>() {
@@ -541,9 +512,9 @@ class BvbTracer extends MouseAdapter {
 				computing = false;
 				try {
 					final Object[] r = get();
-					if (click.dropped || path != pathCount) return; // taken back, or the path was discarded
+					if (path != pathCount) return; // the path was discarded
 					if (starts) pathFrame = frame;
-					onClick((VolumePick) r[0], (SkeletonPick) r[1], fork, click);
+					onClick((VolumePick) r[0], (SkeletonPick) r[1], fork);
 				} catch (final Exception ex) {
 					showStatus(messageOf(ex));
 				} finally {
@@ -573,7 +544,7 @@ class BvbTracer extends MouseAdapter {
 		return (c >= 0 && c < sources.size()) ? sources.get(c) : null;
 	}
 
-	private void onClick(final VolumePick vp, final SkeletonPick sp, final boolean fork, final TracingClick click) {
+	private void onClick(final VolumePick vp, final SkeletonPick sp, final boolean fork) {
 		if (previousNode == null && fork) {
 			// the branch starts on its parent, at the fork point (not at the volume behind it, which in dense
 			// data can be another structure far away in depth)
@@ -599,7 +570,7 @@ class BvbTracer extends MouseAdapter {
 			return;
 		}
 		centering.clicked(attachedTo, node);
-		traceSegment(previousNode, node, forkPoint, click);
+		traceSegment(previousNode, node, forkPoint);
 	}
 
 	/** an Alt+click on a path: the clicked point of the path becomes the fork point */
@@ -725,8 +696,7 @@ class BvbTracer extends MouseAdapter {
 	// ---- tracing ----
 
 	/** traces to a click; the path goes on from there only if that worked (not cancelled, not out of bounds) */
-	private void traceSegment(final Path.PathNode start, final Path.PathNode end, final PointInImage fork,
-			final TracingClick click) {
+	private void traceSegment(final Path.PathNode start, final Path.PathNode end, final PointInImage fork) {
 		final int path = pathCount;
 		computing = true;
 		target = end; // seen at once, also when the search takes long
@@ -763,7 +733,7 @@ class BvbTracer extends MouseAdapter {
 				if (path == pathCount) target = null;
 				try {
 					final Path segment = get();
-					if (path != pathCount || click.dropped) return; // the path was discarded, or the click taken back
+					if (path != pathCount) return; // the path was discarded
 					if (segment == null) {
 						showStatus(cancelled ? "Search cancelled: click again to go on" : "Could not trace (out of bounds?)");
 						return;
@@ -771,7 +741,6 @@ class BvbTracer extends MouseAdapter {
 					addSegment(segment);
 					previousNode = end;
 					forkPoint = null;
-					click.traced = true;
 					showStatus("Click to extend, double-click to end");
 				} catch (final Exception ex) {
 					showStatus("Tracing failed: " + ex.getMessage());
@@ -918,7 +887,6 @@ class BvbTracer extends MouseAdapter {
 			discardPath();
 			return;
 		}
-		lastClick = null;
 		removeLastSegment();
 		forkPoint = null;
 		showProgress();
@@ -934,7 +902,6 @@ class BvbTracer extends MouseAdapter {
 
 	private void clear() {
 		pathCount++;
-		lastClick = null;
 		extending = null;
 		tempPath = null;
 		target = null;

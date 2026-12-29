@@ -34,8 +34,8 @@ import sc.fiji.snt.Path;
 import sc.fiji.snt.util.PointInImage;
 
 /**
- * What {@link BvbTracer} draws in BVB while tracing: the path in progress as a thin tube, and a spot at the point it
- * goes on from and at the click being traced now. Both are transient skeletons (drawn on top, not listed, not saved).
+ * What {@link BvbTracer} draws in BVB while tracing: the path in progress as a thin tube or a line, and a spot at the
+ * point it goes on from and at the click being traced now. Both are transient skeletons (drawn on top, not listed, not saved).
  * All methods run on the EDT.
  */
 class BvbTracingPreview {
@@ -64,6 +64,10 @@ class BvbTracingPreview {
 	 */
 	void show(final BigVolumeBrowser bvb, final Path traced, final PointInImage end, final PointInImage target) {
 		path = update(bvb, path, pathData(traced), PATH_RADIUS);
+		if (path != null) { // tubes or lines, as the finished paths
+			viewer.applyPathStyle(path);
+			viewer.applyLineWidth(path);
+		}
 		spots = update(bvb, spots, spotData(end, target), viewer.getSettings().getSpotRadius());
 	}
 
