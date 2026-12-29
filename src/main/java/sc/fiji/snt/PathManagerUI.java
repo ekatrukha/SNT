@@ -1147,8 +1147,7 @@ public class PathManagerUI extends JDialog implements PathAndFillListener,
         SwingUtilities.invokeLater(() -> {
             if (source == PathManagerUI.this || !pathAndFillManager.enableUIupdates) return;
             if (navToolbar != null) navToolbar.selectedPathsChangedElsewhere(selectedPaths);
-            tree.clearSelection();
-            tree.setSelectedPaths(selectedPaths);
+            tree.replaceSelectedPaths(selectedPaths);
             if (pathAndFillManager.enableUIupdates) {
                 final TreePath first = tree.getSelectionPath();
                 if (first != null) {
@@ -1908,6 +1907,27 @@ public class PathManagerUI extends JDialog implements PathAndFillListener,
                     }
                 }
             }
+        }
+
+        /**
+         * Selects the given paths, and only those, in a single change. Clearing the selection first and then adding
+         * the paths one by one would report every step to the listeners, and the empty selection in between makes
+         * SNT forget in which order the paths were selected (see SNT#deselectLastPath())
+         */
+        void replaceSelectedPaths(final Collection<Path> paths) {
+            assert SwingUtilities.isEventDispatchThread();
+            final Set<Path> selection = (paths == null) ? Set.of() : new HashSet<>(paths);
+            final Set<Path> before = getSelectedPaths();
+            final List<TreePath> treePaths = new ArrayList<>();
+            if (getModel() instanceof HelpfulTreeModel model) {
+                for (final Path path : selection) {
+                    final DefaultMutableTreeNode node = model.getPathToNodeMap().get(path);
+                    if (node != null) treePaths.add(new TreePath(node.getPath()));
+                }
+            }
+            setSelectionPaths(treePaths.toArray(new TreePath[0]));
+            // An unchanged selection fires no event: report it anyway, so that all listeners have it
+            if (before.equals(getSelectedPaths())) PathManagerUI.this.valueChanged(null);
         }
 
         public void setExpandedPaths(final Collection<Path> set) {
