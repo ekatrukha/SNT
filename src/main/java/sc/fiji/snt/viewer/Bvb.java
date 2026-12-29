@@ -38,6 +38,7 @@ import javax.swing.JButton;
 import javax.swing.JComponent;
 import javax.swing.SwingUtilities;
 
+import bvb.core.BVBCards;
 import bvb.core.BVBHost;
 import bvb.core.BigVolumeBrowser;
 import bvb.gui.data.BVBSpimDataInfo;
@@ -88,8 +89,12 @@ public class Bvb {
 
 	/** Skeletons shown, by key (tree label, plus frame for time-lapse data). */
 	private final Map<String, Rendered> rendered = new LinkedHashMap<>();
-	/** BVB sources of the images shown (one per channel). */
-	private final List<BvvStackSource<?>> imageSources = new java.util.concurrent.CopyOnWriteArrayList<>();
+	/** The images shown. Their BVB sources are new after each restart of BVB, see {@link #getImageSources()} */
+	private final List<AbstractSpimData<?>> images = new java.util.concurrent.CopyOnWriteArrayList<>();
+	/** the settings of SNT's card (without SNT: the defaults, as there is no card) */
+	private final BvbSettings settings;
+	private BvbSettingsDialog settingsDialog;
+	private final java.util.concurrent.atomic.AtomicBoolean pathRadiiPending = new java.util.concurrent.atomic.AtomicBoolean();
 	/** tracing by clicks in BVB (SNT's card), created with the first BVB window */
 	private BvbTracer tracer;
 
@@ -109,6 +114,9 @@ public class Bvb {
 	void setRestartListener(final Runnable listener) {
 		restartListener = listener;
 	}
+
+	/** gamma of the colours and of the opacity a volume starts with: shows dim structures better than 1 */
+	private static final double INITIAL_GAMMA = 2;
 
 	/** Trees added with {@link #addTree(Tree)} (not from the Path Manager), by label. */
 	private final Map<String, Tree> standaloneTrees = new LinkedHashMap<>();
@@ -140,6 +148,7 @@ public class Bvb {
 	 */
 	public Bvb(final SNT snt) {
 		this.snt = snt;
+		this.settings = (snt == null) ? new BvbSettings() : BvbSettings.load();
 	}
 
 	/** Creates a standalone viewer (e.g., for scripts): add trees with {@link #addTree(Tree)}. */
@@ -155,7 +164,7 @@ public class Bvb {
 	public synchronized BigVolumeBrowser show() {
 		if (bvb == null || bvb.isClosed()) {
 			rendered.clear();
-			imageSources.clear();
+			images.clear();
 			synchronized (spotLayers) {
 				spotLayers.clear();
 			}
@@ -230,7 +239,7 @@ public class Bvb {
 			return false;
 		}
 		// BVB is SNT's stream viewer itself (BvbStreamViewer): its data is already here
-		if (viewer instanceof BvbStreamViewer sv && sv.getBvb() == this) return !imageSources.isEmpty();
+		if (viewer instanceof BvbStreamViewer sv && sv.getBvb() == this) return !images.isEmpty();
 		final List<SourceAndConverter<?>> sacs = new ArrayList<>(state.getSources());
 		if (sacs.isEmpty()) return false;
 		final String path = viewer.getPrimarySourcePath();
@@ -282,7 +291,7 @@ public class Bvb {
 		final ValuePair<AbstractSpimData<?>, List<BvvStackSource<?>>> added = onEDT(
 				() -> b.addSpimData(spimData, new BVBSpimDataInfo(name, b.dataTreeModel.getIconZarr())));
 		if (added == null) return List.of();
-		imageSources.addAll(added.getB());
+		imageAdded(added);
 		return added.getB();
 	}
 
@@ -309,12 +318,21 @@ public class Bvb {
 				continue;
 			}
 			if (added == null) continue;
-			imageSources.addAll(added.getB());
+			imageAdded(added);
 			shown.addAll(added.getB());
 			for (int k = 0; k < group.size() && k < added.getB().size(); k++)
 				applyConverter(converters.get(group.get(k)), added.getB().get(k));
 		}
 		return shown;
+	}
+
+	/** Keeps track of an image added to BVB, and gives its volumes the look they start with. */
+	private void imageAdded(final ValuePair<AbstractSpimData<?>, List<BvvStackSource<?>>> added) {
+		images.add(added.getA());
+		for (final BvvStackSource<?> source : added.getB()) {
+			source.setDisplayGamma(INITIAL_GAMMA);
+			source.setAlphaGamma(INITIAL_GAMMA);
+		}
 	}
 
 	/** Gives a BVB source the color and display range of a converter, if it has them. */
@@ -335,7 +353,7 @@ public class Bvb {
 		final BigVolumeBrowser b = show();
 		final ValuePair<AbstractSpimData<?>, List<BvvStackSource<?>>> added = onEDT(() -> b.addImagePlus(imp));
 		if (added != null) {
-			imageSources.addAll(added.getB());
+			imageAdded(added);
 			fitFullRangeToData(imp, added.getB());
 		}
 		// start at the frame shown in SNT's image window; from there on the two are independent (as in SNT's BVV
@@ -381,7 +399,7 @@ public class Bvb {
 	 * @throws java.io.IOException if it cannot be read
 	 */
 	public void showImage(final String location) throws java.io.IOException {
-		imageSources.addAll(show().openData(location).getB());
+		imageAdded(show().openData(location));
 	}
 
 	/**
@@ -389,7 +407,14 @@ public class Bvb {
 	 *         {@link BigVolumeBrowser#getSourceRAI(BvvStackSource, int, int)}
 	 */
 	public List<BvvStackSource<?>> getImageSources() {
-		return new ArrayList<>(imageSources);
+		final List<BvvStackSource<?>> sources = new ArrayList<>();
+		final BigVolumeBrowser b = getBVB();
+		if (b == null) return sources;
+		for (final AbstractSpimData<?> image : images) {
+			final List<BvvStackSource<?>> channels = b.getBVVSourcesList(image);
+			if (channels != null) sources.addAll(channels);
+		}
+		return sources;
 	}
 
 	/**
@@ -652,33 +677,97 @@ public class Bvb {
 	 */
 	public double getDefaultMarkerRadius() {
 		if (defaultMarkerRadius > 0) return defaultMarkerRadius;
-		if (snt == null) return 1;
-		final double min = Math.min(snt.getPixelWidth(), Math.min(snt.getPixelHeight(), snt.getPixelDepth()));
-		return (min > 0 && Double.isFinite(min)) ? 5 * min : 1;
+		final double size = voxelSize();
+		return Double.isNaN(size) ? 1 : 5 * size;
 	}
 
 	/**
-	 * @return the tube radius of paths without radii (e.g. traced ones), in world units: by default three times the
-	 *         smallest voxel size of SNT's image (NaN without an image: BVB's automatic radius)
+	 * @return the tube radius of paths without radii (e.g. traced ones), in world units: the "Path radius" of the
+	 *         settings in SNT's card, unless set with {@link #setDefaultPathRadius(double)} (NaN without an image:
+	 *         BVB's automatic radius)
 	 */
 	public double getDefaultPathRadius() {
-		if (defaultPathRadius > 0) return defaultPathRadius;
-		if (snt == null) return Double.NaN;
-		final double min = Math.min(snt.getPixelWidth(), Math.min(snt.getPixelHeight(), snt.getPixelDepth()));
-		return (min > 0 && Double.isFinite(min)) ? 3 * min : Double.NaN;
+		return (defaultPathRadius > 0) ? defaultPathRadius : settings.getPathRadius() * voxelSize();
 	}
 
 	/**
-	 * Sets the tube radius of paths without radii. Applies to trees shown afterwards; BVB's Skeleton tab changes it
-	 * for a tree already shown.
+	 * Sets the tube radius of paths without radii, in this session. Applies to all trees, also those already shown.
 	 *
-	 * @param radius in world units; 0 or less restores the default
+	 * @param radius in world units; 0 or less goes back to the radius of the settings in SNT's card
 	 */
 	public void setDefaultPathRadius(final double radius) {
 		defaultPathRadius = radius;
+		requestPathRadii();
 	}
 
 	private double defaultPathRadius;
+
+	/** @return the smallest voxel size of SNT's image, in world units (NaN without an image) */
+	double voxelSize() {
+		if (snt == null) return Double.NaN;
+		final double size = Math.min(snt.getPixelWidth(), Math.min(snt.getPixelHeight(), snt.getPixelDepth()));
+		return (size > 0 && Double.isFinite(size)) ? size : Double.NaN;
+	}
+
+	// ---- the settings of SNT's card ----
+
+	BvbSettings getSettings() {
+		return settings;
+	}
+
+	/** opens the settings, or brings them to the front. They belong to BVB's window, which is new after a restart */
+	private void showSettings() {
+		final BigVolumeBrowser b = getBVB();
+		if (b == null) return;
+		if (settingsDialog == null || !settingsDialog.isDisplayable() || settingsDialog.getOwner() != b.bvvFrame)
+			settingsDialog = new BvbSettingsDialog(b.bvvFrame, this);
+		settingsDialog.setVisible(true);
+		settingsDialog.toFront();
+	}
+
+	void setPathRadiusVoxels(final double voxels) {
+		settings.setPathRadius(voxels);
+		setDefaultPathRadius(0);
+	}
+
+	void setUsePathRadii(final boolean use) {
+		settings.setUsePathRadii(use);
+		requestPathRadii();
+	}
+
+	void setSpotRadiusVoxels(final double voxels) {
+		settings.setSpotRadius(voxels);
+		if (tracer != null) tracer.showProgress();
+	}
+
+	void setTraceBox(final boolean show, final int voxels) {
+		settings.setTraceBox(show);
+		settings.setTraceRegionSize(voxels);
+		if (tracer != null) tracer.showProgress();
+	}
+
+	/** gives all paths shown the radii of the settings, off the EDT: it rebuilds their meshes */
+	private void requestPathRadii() {
+		if (!isOpen() || !pathRadiiPending.compareAndSet(false, true)) return;
+		new Thread(() -> {
+			synchronized (rendered) {
+				pathRadiiPending.set(false); // a change from here on needs another round
+				for (final Rendered r : rendered.values()) applyRadii(r.shape);
+			}
+			final BigVolumeBrowser b = getBVB();
+			if (b != null) b.repaintBVV();
+		}, "SNT BVB path radii").start();
+	}
+
+	/**
+	 * Traced paths have no radii: BVB's automatic radius (half the node spacing) would hide them inside the structure
+	 * they follow.
+	 */
+	private void applyRadii(final SkeletonShape shape) {
+		shape.setUseRadii(settings.isUsePathRadii());
+		final double radius = getDefaultPathRadius();
+		if (Double.compare(radius, shape.getDefaultRadius()) != 0) shape.setDefaultRadius(radius);
+	}
 
 	/**
 	 * Sets the sphere radius used for bookmarks and annotations without a size. Applies to layers set afterwards.
@@ -801,13 +890,10 @@ public class Bvb {
 				if (old == null) {
 					// zoom onto the paths only when there is nothing else to see: with a volume shown, the view stays
 					// where the user is tracing (a zoom when the first path is finished would move it under the mouse)
-					final boolean focus = rendered.isEmpty() && imageSources.isEmpty();
+					final boolean focus = rendered.isEmpty() && images.isEmpty();
 					final SkeletonShape shape = b.addSkeleton(e.getKey(), data, focus);
 					if (part.timePoint >= 0) shape.setTimePoint(part.timePoint);
-					// traced paths have no radii: BVB's automatic radius (half the node spacing) would hide them
-					// inside the structure they follow
-					final double r = getDefaultPathRadius();
-					if (r > 0 && part.paths.stream().anyMatch(p -> !p.hasRadii())) shape.setDefaultRadius(r);
+					applyRadii(shape);
 					rendered.put(e.getKey(), new Rendered(shape, geometryHash, colorHash));
 				} else if (old.geometryHash != geometryHash) {
 					b.replaceSkeleton(old.shape, data);
@@ -965,12 +1051,17 @@ public class Bvb {
 
 		@Override
 		public void install(final BigVolumeBrowser b) {
+			// SNT adds the data: these two would only push SNT's card out of sight
+			b.setCardExpanded(BVBCards.CARD_ADD_VOLUMES, false);
+			b.setCardExpanded(BVBCards.CARD_ADD_SHAPES, false);
 			if (snt == null) return;
 			// sync: as the sync button of SNT's BVV viewer (icon a bit smaller, it looks large)
 			final JButton sync = BvbTracer.actionButton(IconFactory.GLYPH.SYNC, BvbTracer.ICON_SCALE * .9f,
 					"Sync with SNT: reload the paths of the Path Manager and the bookmarks",
 					() -> new Thread(Bvb.this::sync, "SNT BVB sync").start());
-			final JComponent panel = tracer().controls(sync);
+			final JButton options = BvbTracer.actionButton(IconFactory.GLYPH.SLIDERS, BvbTracer.ICON_SCALE * .9f,
+					"<html>Settings: path radius, click spots, centering the view on clicks,<br>and clipping or zooming to a region while tracing", Bvb.this::showSettings);
+			final JComponent panel = tracer().controls(options, sync);
 			b.addCard("SNT", panel, true);
 			// clicks on the canvas trace (the canvas is new after a restart)
 			tracer().attach(b);

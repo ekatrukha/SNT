@@ -37,7 +37,6 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.util.ArrayDeque;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Deque;
 import java.util.EnumMap;
 import java.util.HashSet;
@@ -67,8 +66,6 @@ import javax.swing.text.JTextComponent;
 import bvb.core.BigVolumeBrowser;
 import bvb.picking.SkeletonPick;
 import bvb.picking.VolumePick;
-import bvb.shapes.SkeletonData;
-import bvb.shapes.SkeletonShape;
 import bvvpg.vistools.BvvStackSource;
 import ij.measure.Calibration;
 import sc.fiji.snt.Path;
@@ -88,7 +85,7 @@ import sc.fiji.snt.util.PointInImage;
  * <li>on a time-lapse, SNT traces on the frame BVB shows ({@link BvbFrameLoader});</li>
  * <li>a double-click finishes the path and adds it to the Path Manager; Alt+click on an existing path starts
  * a branch from it (BVB's skeleton picking: the branch id is the path id);</li>
- * <li>the path in progress shows as a transient skeleton in BVB; while it exists, BVB does not restart.</li>
+ * <li>the path in progress shows in BVB ({@link BvbTracingPreview}); while it exists, BVB does not restart.</li>
  * </ul>
  */
 class BvbTracer extends MouseAdapter {
@@ -97,9 +94,6 @@ class BvbTracer extends MouseAdapter {
 	private static final int CLICK_TOLERANCE_PX = 4;
 	/** longest wait for a requested sync before picking a path (one finished a moment ago may not be in BVB yet) */
 	private static final long SYNC_WAIT_MS = 3000;
-
-	/** colour of the path in progress */
-	private static final int PROGRESS_ARGB = new Color(0, 255, 255).getRGB();
 
 	enum Mode { NONE, MANUAL, INTERACTIVE }
 
@@ -134,7 +128,11 @@ class BvbTracer extends MouseAdapter {
 	/** the last single click: the first half of a double-click, if one follows */
 	private TracingClick lastClick;
 	private volatile Future<?> search;
-	private SkeletonShape progress;
+	/** the click a segment is being traced to */
+	private Path.PathNode target;
+	private final BvbTracingPreview preview;
+	private final BvbCentering centering;
+	private final BvbTraceBox traceBox;
 
 	private Point pressPoint;
 	// the last mouse position on BVB's canvas, for the G keys (the path nearest the cursor)
@@ -149,6 +147,9 @@ class BvbTracer extends MouseAdapter {
 		this.viewer = viewer;
 		this.menu = new BvbMenu(snt, this);
 		this.frames = new BvbFrameLoader(snt, viewer);
+		this.centering = new BvbCentering(snt, viewer);
+		this.traceBox = new BvbTraceBox(snt, viewer);
+		this.preview = new BvbTracingPreview(viewer);
 	}
 
 	// ---- controls in SNT's card ----
@@ -286,7 +287,8 @@ class BvbTracer extends MouseAdapter {
 		if (attachedTo != null && attachedTo.bvvViewer != null)
 			removeListeners(attachedTo);
 		attachedTo = null;
-		progress = null;
+		preview.reset();
+		traceBox.reset();
 	}
 
 	private void removeListeners(final BigVolumeBrowser bvb) {
@@ -468,6 +470,7 @@ class BvbTracer extends MouseAdapter {
 		}
 		lastClick = null;
 		if (computing) return; // a segment is still being traced
+		if (centering.isMoving()) return; // the click would land where the point was a moment ago
 		traceAt(e.getPoint(), e.isAltDown() || pressAltDown);
 	}
 
@@ -516,7 +519,7 @@ class BvbTracer extends MouseAdapter {
 		// a click that continues a path lands on the structure nearest to its last node in depth, not on a brighter one
 		// in front of or behind it
 		final double[] near = starts ? null : new double[] { previousNode.x, previousNode.y, previousNode.z };
-		final TracingClick click = new TracingClick(tempPath != null);
+		final TracingClick click = new TracingClick(!segmentSizes.isEmpty());
 		final int path = pathCount;
 		lastClick = click;
 		computing = true;
@@ -579,6 +582,7 @@ class BvbTracer extends MouseAdapter {
 			segmentSizes.clear();
 			showProgress();
 			showStatus("Branch started: click to extend");
+			centering.pathStarted(attachedTo, previousNode);
 			return;
 		}
 		if (vp == null) {
@@ -587,12 +591,14 @@ class BvbTracer extends MouseAdapter {
 		}
 		final Path.PathNode node = new Path.PathNode(vp.world);
 		if (previousNode == null) {
+			centering.pathStarted(attachedTo, node);
 			previousNode = node;
 			segmentSizes.clear();
 			showProgress();
 			showStatus("Click to extend, double-click to end");
 			return;
 		}
+		centering.clicked(attachedTo, node);
 		traceSegment(previousNode, node, forkPoint, click);
 	}
 
@@ -723,6 +729,8 @@ class BvbTracer extends MouseAdapter {
 			final TracingClick click) {
 		final int path = pathCount;
 		computing = true;
+		target = end; // seen at once, also when the search takes long
+		showProgress();
 		final boolean manual = mode == Mode.MANUAL;
 		showStatus("Tracing...");
 		if (!manual) showBusy(true);
@@ -752,6 +760,7 @@ class BvbTracer extends MouseAdapter {
 				showBusy(false);
 				final boolean cancelled = search != null && search.isCancelled();
 				search = null;
+				if (path == pathCount) target = null;
 				try {
 					final Path segment = get();
 					if (path != pathCount || click.dropped) return; // the path was discarded, or the click taken back
@@ -763,11 +772,11 @@ class BvbTracer extends MouseAdapter {
 					previousNode = end;
 					forkPoint = null;
 					click.traced = true;
-					showProgress();
 					showStatus("Click to extend, double-click to end");
 				} catch (final Exception ex) {
 					showStatus("Tracing failed: " + ex.getMessage());
 				} finally {
+					showProgress();
 					finishIfPending();
 				}
 			}
@@ -785,11 +794,11 @@ class BvbTracer extends MouseAdapter {
 		segmentSizes.push(tempPath.size() - before);
 	}
 
-	/** takes the last segment off a path that has several */
+	/** takes the last segment off; the start point stays when it was the only one (Path keeps its last node) */
 	private void removeLastSegment() {
 		final int n = segmentSizes.pop();
 		for (int i = 0; i < n; i++) tempPath.removeNode(tempPath.size() - 1);
-		if (tempPath.size() > 0) previousNode = new Path.PathNode(tempPath.lastNode());
+		previousNode = new Path.PathNode(tempPath.lastNode());
 	}
 
 	/** a finish asked for while a click was being traced */
@@ -880,6 +889,7 @@ class BvbTracer extends MouseAdapter {
 		forkPoint = null;
 		segmentSizes.clear();
 		showProgress();
+		centering.pathStarted(attachedTo, previousNode);
 		showStatus("Extending " + base.getName() + ": click to add");
 	}
 
@@ -910,17 +920,6 @@ class BvbTracer extends MouseAdapter {
 		}
 		lastClick = null;
 		removeLastSegment();
-		if (tempPath.size() == 0 && extending != null) { // back at the end of the path being extended
-			tempPath = null;
-			previousNode = new Path.PathNode(extending.lastNode());
-			showProgress();
-			showStatus("Segment undone");
-			return;
-		}
-		if (tempPath.size() == 0) {
-			discardPath();
-			return;
-		}
 		forkPoint = null;
 		showProgress();
 		showStatus("Segment undone");
@@ -938,10 +937,12 @@ class BvbTracer extends MouseAdapter {
 		lastClick = null;
 		extending = null;
 		tempPath = null;
+		target = null;
 		previousNode = null;
 		forkPoint = null;
 		pendingFinish = false;
 		segmentSizes.clear();
+		centering.pathEnded(attachedTo);
 		showProgress();
 	}
 
@@ -952,34 +953,10 @@ class BvbTracer extends MouseAdapter {
 		return p;
 	}
 
-	/** the path in progress (or the first click) as a transient skeleton in BVB */
-	private void showProgress() {
-		final BigVolumeBrowser bvb = attachedTo;
-		if (bvb == null) return;
-		final Path shown = (tempPath != null) ? tempPath : (previousNode != null ? onePointPath(previousNode) : null);
-		if (shown == null) {
-			if (progress != null) bvb.removeSkeleton(progress);
-			progress = null;
-			return;
-		}
-		SkeletonData data = Bvb.toSkeletonData(Collections.singletonList(shown));
-		final java.util.Map<Integer, int[]> colors = new java.util.HashMap<>();
-		for (final SkeletonData.Branch br : data.branches()) colors.put(br.getId(), new int[] { PROGRESS_ARGB });
-		data = data.withBranchColors(colors);
-		if (progress == null) {
-			progress = bvb.addTransientSkeleton(data);
-			// a thin tube of fixed radius: traced segments have no radii, and BVB's automatic radius (half the node
-			// spacing) makes a long manual segment a fat tube
-			progress.setUseRadii(false);
-			progress.setDefaultRadius(progressRadius());
-		}
-		else bvb.replaceSkeleton(progress, data);
-	}
-
-	/** radius of the path in progress: one voxel (the smallest voxel size) */
-	private double progressRadius() {
-		final Calibration cal = snt.getCalibration();
-		final double r = Math.min(cal.pixelWidth, Math.min(cal.pixelHeight, cal.pixelDepth));
-		return (r > 0 && Double.isFinite(r)) ? r : 1;
+	/** draws the path in progress, the point it goes on from and the click being traced now, and moves the trace box */
+	void showProgress() {
+		if (attachedTo == null) return;
+		preview.show(attachedTo, tempPath, previousNode, target);
+		traceBox.show(previousNode);
 	}
 }
