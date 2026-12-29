@@ -6698,7 +6698,8 @@ public class SNTUI extends JDialog {
         }
     }
 
-    protected void ctPositionChanged() {
+    /** Updates the Data Source controls after the channel/frame being traced was changed elsewhere. On the EDT */
+    public void ctPositionChanged() {
         final ImagePlus imp = plugin.getImagePlus();
         final JPanel newSourcePanel = sourcePanel(imp);
         final GridBagLayout layout = (GridBagLayout) newSourcePanel.getLayout();

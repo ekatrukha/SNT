@@ -51,7 +51,6 @@ import bdv.viewer.SourceAndConverter;
 import bvvpg.vistools.BvvStackSource;
 import mpicbg.spim.data.generic.AbstractSpimData;
 import net.imglib2.util.ValuePair;
-import ij.ImageListener;
 import ij.ImagePlus;
 import sc.fiji.snt.BookmarkManager;
 import sc.fiji.snt.Path;
@@ -164,7 +163,6 @@ public class Bvb {
 			newBvb.startBVB(TITLE, host);
 			bvb = newBvb;
 			listenToBookmarks(true);
-			listenToFrames(true);
 		}
 		return bvb;
 	}
@@ -220,8 +218,7 @@ public class Bvb {
 
 	/**
 	 * Stream mode: shows the sources of SNT's big viewer (BVV or BDV) in BVB, with their colors and display ranges.
-	 * The sources themselves are shared, so their data is not loaded twice. Links BVB's timepoint with that viewer's
-	 * (and so with SNT's frame).
+	 * The sources themselves are shared, so their data is not loaded twice. Links BVB's timepoint with that viewer's.
 	 *
 	 * @return true if sources were added
 	 */
@@ -341,8 +338,9 @@ public class Bvb {
 			imageSources.addAll(added.getB());
 			fitFullRangeToData(imp, added.getB());
 		}
-		// start at the frame shown in SNT's image window (then linked both ways, see listenToFrames)
-		if (added != null && imp == linkedImage()) setBVBTimepoint(imp.getT() - 1);
+		// start at the frame shown in SNT's image window; from there on the two are independent (as in SNT's BVV
+		// viewer), and SNT traces on the frame BVB shows (see BvbFrameLoader)
+		if (added != null && imp.getNFrames() > 1) setBVBTimepoint(imp.getT() - 1);
 		return added != null;
 	}
 
@@ -515,7 +513,6 @@ public class Bvb {
 	public void dispose() {
 		if (tracer != null) tracer.detach();
 		listenToBookmarks(false);
-		listenToFrames(false);
 		unlinkStreamViewer();
 		final BigVolumeBrowser b = bvb;
 		if (b != null && !b.isClosed()) SwingUtilities.invokeLater(b::shutDownAll);
@@ -709,45 +706,8 @@ public class Bvb {
 		});
 	}
 
-	/**
-	 * Timepoint link, both ways, for SNT's time-lapse image: moving the T slider of SNT's image window moves BVB's
-	 * time slider, and moving BVB's slider moves the image window's T slider (as if the user did it: SNT's frame for
-	 * tracing changes as usual, when a path is started there or with "Change C,T").
-	 */
-	private final ImageListener frameListener = new ImageListener() {
-		@Override
-		public void imageOpened(final ImagePlus imp) {
-		}
-
-		@Override
-		public void imageClosed(final ImagePlus imp) {
-		}
-
-		@Override
-		public void imageUpdated(final ImagePlus imp) {
-			if (imp != null && imp == linkedImage()) setBVBTimepoint(imp.getT() - 1);
-		}
-	};
-	private boolean listeningToFrames;
-
-	private void listenToFrames(final boolean listen) {
-		if (snt == null) return;
-		synchronized (frameListener) {
-			if (listen && !listeningToFrames) ImagePlus.addImageListener(frameListener);
-			else if (!listen && listeningToFrames) ImagePlus.removeImageListener(frameListener);
-			listeningToFrames = listen;
-		}
-	}
-
-	/** @return SNT's image if it is a time-lapse, otherwise null (nothing to link) */
-	private ImagePlus linkedImage() {
-		if (snt == null) return null;
-		final ImagePlus imp = snt.getImagePlus();
-		return (imp != null && imp.getNFrames() > 1) ? imp : null;
-	}
-
-	/** SNT → BVB: sets BVB's timepoint (0-based) if it differs. */
-	private void setBVBTimepoint(final int t) {
+	/** Sets BVB's timepoint (0-based) if it differs. Any thread. */
+	void setBVBTimepoint(final int t) {
 		final BigVolumeBrowser b = getBVB();
 		if (b == null || t < 0) return;
 		SwingUtilities.invokeLater(() -> {
@@ -780,22 +740,15 @@ public class Bvb {
 		if (v != null && v.getViewerState() != null) v.getViewerState().changeListeners().remove(streamListener);
 	}
 
-	/** BVB → SNT: shows BVB's timepoint (0-based) in SNT's image window, or in its big viewer in stream mode. */
-	private void setImageFrame(final int t) {
+	/** Stream mode: shows BVB's timepoint (0-based) in SNT's big viewer. */
+	private void setStreamViewerTimepoint(final int t) {
 		final AbstractBigViewer v = streamViewer;
-		if (v != null && !v.isDisposed()) {
-			final bdv.viewer.SynchronizedViewerState state = v.getViewerState();
-			if (state.getCurrentTimepoint() != t && t < state.getNumTimepoints())
-				SwingUtilities.invokeLater(() -> {
-					if (state.getCurrentTimepoint() != t) state.setCurrentTimepoint(t);
-				});
-			return;
-		}
-		final ImagePlus imp = linkedImage();
-		if (imp == null || t + 1 == imp.getT() || t + 1 > imp.getNFrames()) return;
-		SwingUtilities.invokeLater(() -> {
-			if (imp.getT() != t + 1) imp.setT(t + 1);
-		});
+		if (v == null || v.isDisposed()) return;
+		final bdv.viewer.SynchronizedViewerState state = v.getViewerState();
+		if (state.getCurrentTimepoint() != t && t < state.getNumTimepoints())
+			SwingUtilities.invokeLater(() -> {
+				if (state.getCurrentTimepoint() != t) state.setCurrentTimepoint(t);
+			});
 	}
 
 	/** Syncs bookmarks on a background thread, once for a burst of changes (e.g. loading a file). */
@@ -877,7 +830,8 @@ public class Bvb {
 		return snt != null && snt.isShowOnlyActiveCTposPaths() && isTimeLapse();
 	}
 
-	private boolean isTimeLapse() {
+	/** @return whether SNT's image has several frames */
+	boolean isTimeLapse() {
 		if (snt == null) return false;
 		if (snt.isStreamMode()) {
 			final AbstractBigViewer viewer = (snt.getUI() == null) ? null : snt.getUI().getActiveBigViewer();
@@ -1029,7 +983,7 @@ public class Bvb {
 
 		@Override
 		public void timePointChanged(final int timePoint) {
-			setImageFrame(timePoint);
+			setStreamViewerTimepoint(timePoint);
 		}
 
 		@Override
@@ -1049,7 +1003,6 @@ public class Bvb {
 				spotLayers.clear();
 			}
 			listenToBookmarks(false);
-			listenToFrames(false);
 			unlinkStreamViewer();
 		}
 	}
