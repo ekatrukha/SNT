@@ -1395,7 +1395,8 @@ public class ImgUtils {
         // does not have other zero dimensions
         RandomAccessibleInterval<T> out = ImageJFunctions.wrapReal(imp);
         if (imp.getNChannels() <= 1) { // No C axis
-            out = Views.permute(Views.addDimension(out, 0, 0), 2, out.numDimensions());
+            // moved, not swapped with Z: that would exchange Z and T in a time-lapse ([X,Y,Z,T] -> [X,Y,C,T,Z])
+            out = Views.moveAxis(Views.addDimension(out, 0, 0), out.numDimensions(), 2);
         }
         if (imp.getNSlices() <= 1) { // No Z axis
             out = Views.permute(Views.addDimension(out, 0, 0), 3, out.numDimensions());
