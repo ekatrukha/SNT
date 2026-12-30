@@ -362,9 +362,13 @@ public abstract class SearchThread extends AbstractSearch {
                     final int new_z = p.z + zdiff;
                     if (new_z < zMin || new_z > zMax) continue;
 
-                    if (nodes_as_image_this_search.getSlice(new_z) == null) {
-                        nodes_as_image_this_search.newSlice(new_z);
+                    // Looked up once per z-plane, not for each neighbor (the lookup is slow compared to the rest)
+                    SearchImage<DefaultSearchNode> sliceThisSearch = nodes_as_image_this_search.getSlice(new_z);
+                    if (sliceThisSearch == null) {
+                        sliceThisSearch = nodes_as_image_this_search.newSlice(new_z);
                     }
+                    final SearchImage<DefaultSearchNode> sliceOtherSearch = bidirectional
+                            ? nodes_as_image_other_search.getSlice(new_z) : null;
 
                     for (int xdiff = -1; xdiff <= 1; xdiff++)
                         for (int ydiff = -1; ydiff <= 1; ydiff++) {
@@ -400,13 +404,13 @@ public abstract class SearchThread extends AbstractSearch {
 
                             // Is this newNode really new?
                             alreadyThereInThisSearch =
-                                    nodes_as_image_this_search.getSlice(new_z).getValue(newNode.x, newNode.y);
+                                    sliceThisSearch.getValue(newNode.x, newNode.y);
 
                             if (alreadyThereInThisSearch == null) {
                                 newNode.searchStatus = fromStart ? OPEN_FROM_START
                                         : OPEN_FROM_GOAL;
                                 newNode.heapHandle = open_queue.insert(newNode);
-                                nodes_as_image_this_search.getSlice(new_z).setValue(newNode.x, newNode.y, newNode);
+                                sliceThisSearch.setValue(newNode.x, newNode.y, newNode);
                             }
                             else {
 
@@ -437,10 +441,10 @@ public abstract class SearchThread extends AbstractSearch {
                                 }
                             }
 
-                            if (bidirectional && nodes_as_image_other_search.getSlice(new_z) != null) {
+                            if (sliceOtherSearch != null) {
 
                                 alreadyThereInOtherSearch =
-                                        nodes_as_image_other_search.getSlice(new_z).getValue(newNode.x, newNode.y);
+                                        sliceOtherSearch.getValue(newNode.x, newNode.y);
                                 if (alreadyThereInOtherSearch != null) {
 
                                     Path result;
